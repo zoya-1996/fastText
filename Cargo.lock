@@ -1799,6 +1799,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "data-url",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "gpui-pre-reqwest-client",

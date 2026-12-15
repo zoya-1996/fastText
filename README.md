@@ -68,7 +68,7 @@
   - **壁纸的浓度**：有壁纸时多一行滑块，往右更清楚，往左更淡、文字更好读。正在编辑的那一块此时像一片磨砂玻璃，带着壁纸的色调，但图案不会从正在写的文字后面透出来。
   - 应用会保存一份壁纸图片的副本，原文件之后移动或删除都不影响。
   - **启动动画**：是否播放、展示时长、播放什么，以及一个“预览”按钮，见下一条。
-- **启动动画**：打开软件时，整个窗口先是一片星空（浅色主题下是暮色），中间依次出现一颗星、应用的名字和一道彩虹，然后淡出、露出窗口。
+- **启动动画**（默认关闭，2026-12-15 起；在“设置 → 外观 → 启动动画”里打开）：打开软件时，整个窗口先是一片星空（浅色主题下是暮色），中间依次出现一颗星、应用的名字和一道彩虹，然后淡出、露出窗口。
   - **时长**可以调，2 到 10 秒，默认 4 秒。
   - **可以换成自己的画面**：在设置里选一张图片、动图（png、jpg、webp、gif、bmp）或一段视频（mp4、mov，H.264 编码）。它和壁纸一样整张显示，空出来的地方用画面模糊后的颜色填满；静止的图片会极慢地放大一点，动图和视频自己会动，视频比动画短就从头再放。应用保存一份副本；“恢复默认”换回星空。
   - **预览**：设置里的“预览”按钮立刻播放一遍，不用重启。
@@ -150,6 +150,7 @@ open dist/fastText.app
 需要知道的几点：
 
 - Windows 和 Linux 的包还没有经过验证。快捷键在这两个系统上已经换成 `Ctrl`，但菜单用的还是 macOS 的系统菜单栏，设置文件的位置等也还是 macOS 的写法。这两个任务失败不会拦住 macOS 的发布，只是 Release 里少对应的包。
+- Windows 的 `fastText.exe` 带应用图标（2026-12-15 起，构建时由 `build.rs` 放进去），任务里的“检查图标”一步确认它在 exe 里。在 Windows 上实际显示得怎样，还没有人看过。
 - macOS 的包是临时签名的，从网上下载后第一次打开会被系统拦下，需要在“系统设置 → 隐私与安全性”里点“仍要打开”。要去掉这一步，需要 Apple 的 Developer ID 证书和公证。
 - 它不会在每次推送时运行：三个系统各编译一遍要不少时间，而且私有仓库里 macOS 的运行时长按十倍计费。
 
@@ -248,7 +249,7 @@ cargo run --features snapshot --example snapshot -- \
 - **AI**：见上。
 - **飞书**：见上“推送到飞书”。推送过的文档的记录（推过去的原文、飞书当时的样子，用来拉回）在设置目录的 `feishu-documents` 文件夹里，一篇一个文件。
 
-偏好保存在 `~/Library/Application Support/fastText/settings.json`，包括外观、视图、侧边栏、字号、上次打开的文件夹和编辑块的背景色。把 `remote_images` 设为 `false` 可以禁止预览请求远程图片。`selection_toolbar`、`restore_documents`、`restore_folder`、`startup_folder`、`file_sort`、`file_sort_reversed`、`auto_save`、`reload_changed_files`、`line_endings`（`Keep`、`Lf`）、`page_width`（`Narrow`、`Medium`、`Wide`、`Full`）对应通用和编辑器两页；`body_font`（`Default`、`Serif`、`Custom`）是正文字体，`body_font_family` 是自选的那一种的名字，`line_spacing`（`Compact`、`Regular`、`Loose`）是行距；`image_placement`（`Keep`、`BesideDocument`、`Folder`、`Upload`）、`image_folder_name`、`image_folder`、`image_upload_command` 对应图片一页；`keys` 是改过的快捷键，命令的代号对着键（比如 `"bold": "cmd-shift-b"`），空字符串表示这个命令不要快捷键。`editing_style` 是编辑块的样式（`Rainbow`、`Starry`、`Plain`，或者不要底板的 `Off`）；`editing_background` 是给编辑块自选的颜色，写成 `#RRGGBB` 或带透明度的 `#RRGGBBAA`，有它时代替样式；`editing_background_image` 是壁纸图片副本的位置，副本和设置文件放在同一个目录里；`background_image_strength` 是壁纸的浓度，0 到 1；`startup_animation` 设为 `false` 可以关掉启动动画，`startup_animation_seconds` 是它的时长（2 到 10 秒），`startup_animation_image` 是自选画面的副本的位置。`ai` 是 AI 用的服务：`provider`（服务的代号，自己填的是 `custom`）、`protocol`（`OpenAi` 或 `Anthropic`）、`base_url` 和 `model`。密钥不在这个文件里，在同一个目录的 `ai-keys.json` 里，按服务的地址各存一条。`feishu` 是飞书的应用和去处：`app_id` 和 `folder`（文件夹的地址或 token，空着是“我的空间”最外层）；App Secret 和登录得到的令牌在同一个目录的 `feishu-keys.json` 里。
+偏好保存在 `~/Library/Application Support/fastText/settings.json`，包括外观、视图、侧边栏、字号、上次打开的文件夹和编辑块的背景色。把 `remote_images` 设为 `false` 可以禁止预览请求远程图片。`selection_toolbar`、`restore_documents`、`restore_folder`、`startup_folder`、`file_sort`、`file_sort_reversed`、`auto_save`、`reload_changed_files`、`line_endings`（`Keep`、`Lf`）、`page_width`（`Narrow`、`Medium`、`Wide`、`Full`）对应通用和编辑器两页；`body_font`（`Default`、`Serif`、`Custom`）是正文字体，`body_font_family` 是自选的那一种的名字，`line_spacing`（`Compact`、`Regular`、`Loose`）是行距；`image_placement`（`Keep`、`BesideDocument`、`Folder`、`Upload`）、`image_folder_name`、`image_folder`、`image_upload_command` 对应图片一页；`keys` 是改过的快捷键，命令的代号对着键（比如 `"bold": "cmd-shift-b"`），空字符串表示这个命令不要快捷键。`editing_style` 是编辑块的样式（`Rainbow`、`Starry`、`Plain`，或者不要底板的 `Off`）；`editing_background` 是给编辑块自选的颜色，写成 `#RRGGBB` 或带透明度的 `#RRGGBBAA`，有它时代替样式；`editing_background_image` 是壁纸图片副本的位置，副本和设置文件放在同一个目录里；`background_image_strength` 是壁纸的浓度，0 到 1；`startup_animation` 是启动时是否播放启动动画（默认 `false`；2026-12-15 之前写下的设置文件里的 `true` 读进来时会改成 `false`，要看就在设置里重新打开），`startup_animation_seconds` 是它的时长（2 到 10 秒），`startup_animation_image` 是自选画面的副本的位置。`ai` 是 AI 用的服务：`provider`（服务的代号，自己填的是 `custom`）、`protocol`（`OpenAi` 或 `Anthropic`）、`base_url` 和 `model`。密钥不在这个文件里，在同一个目录的 `ai-keys.json` 里，按服务的地址各存一条。`feishu` 是飞书的应用和去处：`app_id` 和 `folder`（文件夹的地址或 token，空着是“我的空间”最外层）；App Secret 和登录得到的令牌在同一个目录的 `feishu-keys.json` 里。
 
 ## 已知限制
 
@@ -311,6 +312,7 @@ cargo run --features snapshot --example snapshot -- \
 ```text
 fastText/
 ├── Cargo.toml
+├── build.rs               # 在 Windows 上构建时把应用图标放进 fastText.exe
 ├── src/
 │   ├── main.rs            # 命令行入口
 │   ├── lib.rs             # 应用启动、窗口、Finder 打开文件
@@ -332,7 +334,7 @@ fastText/
 │   └── workspace/         # 窗口根视图：标签页、侧边栏、AI 面板、飞书、滚动同步
 ├── assets/themes/         # 主题配色
 ├── assets/icons/          # 自己画的图标（侧边栏的几个）
-├── resources/             # Info.plist 与图标
+├── resources/             # Info.plist，应用图标（“疾光 · 光标”：AppIcon.icns 给 macOS，AppIcon.ico 给 Windows，都由 scripts/make-icon.sh 从 scripts/make-icon.swift 生成），fastText.rc（exe 里放什么）
 ├── scripts/               # 打包与图标生成
 ├── examples/snapshot.rs   # 离屏截图工具
 ├── vendor/                # 改过几处的 gpui-kit 组件（gpui-base、gpui-component），见 vendor/README.md

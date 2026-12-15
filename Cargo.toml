@@ -59,6 +59,11 @@ trash = { version = "5.4", default-features = false, features = ["coinit_apartme
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 
+# Puts the icon into fastText.exe; see `build.rs`. Built only on Windows,
+# where GPUI already uses it, at this version, for its manifest.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
 

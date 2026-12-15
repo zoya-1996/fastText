@@ -1,0 +1,11 @@
+// What Windows reads from fastText.exe besides the code; build.rs compiles
+// this into the exe.
+//
+// Icon 1 is what Explorer shows for the file, and what GPUI loads for the
+// window's title bar and the taskbar (`LoadImageW` with resource 1).
+// Drawn by scripts/make-icon.swift.
+//
+// No manifest here: GPUI (gpui-pre, with its `windows-manifest` feature)
+// puts its own into the exe as manifest 1, and a second one would stop the
+// link with a duplicate resource.
+1 ICON "AppIcon.ico"

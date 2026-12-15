@@ -147,7 +147,7 @@ pub enum LineEndings {
 
 /// The version settings are written with. A file from before a version
 /// lacks what that version introduced; see [`Settings::migrated`].
-const SETTINGS_VERSION: u32 = 4;
+const SETTINGS_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,7 +226,9 @@ pub struct Settings {
     /// How strongly that picture shows through the page's color, from 0
     /// (not at all) to 1 (as it is).
     pub background_image_strength: f32,
-    /// Whether the startup animation plays when the app starts.
+    /// Whether the startup animation plays when the app starts: only where
+    /// the user turned it on (off by default since 2026-12-15, the user's
+    /// call: the app opens straight onto the document).
     pub startup_animation: bool,
     /// How long it plays, in seconds.
     pub startup_animation_seconds: f32,
@@ -285,7 +287,7 @@ impl Default for Settings {
             editing_background: None,
             editing_background_image: None,
             background_image_strength: 0.3,
-            startup_animation: true,
+            startup_animation: false,
             startup_animation_seconds: 4.,
             startup_animation_image: None,
             keys: BTreeMap::new(),
@@ -321,6 +323,13 @@ impl Settings {
             // there to be switched on, and are off until someone does.
             self.selection_toolbar = false;
             self.assistant_on_selection = false;
+        }
+        if self.version < 5 {
+            // The startup animation was on in every file before version 5,
+            // for want of saying otherwise. Since then the app opens
+            // straight onto the document; the animation is there to be
+            // switched on, and is off until someone does.
+            self.startup_animation = false;
         }
         self.version = SETTINGS_VERSION;
         self
@@ -393,6 +402,25 @@ mod tests {
         .unwrap();
         let chosen = serde_json::from_str::<Settings>(&json).unwrap().migrated();
         assert!(chosen.selection_toolbar && chosen.assistant_on_selection);
+    }
+
+    #[test]
+    fn the_startup_animation_plays_only_where_the_user_turned_it_on() {
+        assert!(!Settings::default().startup_animation);
+        // It was on in every file before version 5, for want of saying
+        // otherwise; that was not a choice, and is not kept.
+        let before: Settings =
+            serde_json::from_str(r#"{"version":4,"startup_animation":true}"#).unwrap();
+        let migrated = before.migrated();
+        assert!(!migrated.startup_animation);
+        // Switched on in this version, it stays on.
+        let json = serde_json::to_string(&Settings {
+            startup_animation: true,
+            ..migrated
+        })
+        .unwrap();
+        let chosen = serde_json::from_str::<Settings>(&json).unwrap().migrated();
+        assert!(chosen.startup_animation);
     }
 
     #[test]

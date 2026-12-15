@@ -1,5 +1,6 @@
 #!/bin/sh
-# Regenerates resources/AppIcon.icns from scripts/make-icon.swift.
+# Regenerates the app icon from scripts/make-icon.swift: resources/AppIcon.icns
+# for macOS and resources/AppIcon.ico for Windows (put into the exe by build.rs).
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,3 +19,6 @@ done
 
 iconutil --convert icns --output "$root/resources/AppIcon.icns" "$iconset"
 echo "resources/AppIcon.icns"
+
+swift "$root/scripts/make-icon.swift" --windows "$root/resources/AppIcon.ico"
+echo "resources/AppIcon.ico"

@@ -113,6 +113,32 @@ jobs:
           key: windows
       - name: 构建
         run: cargo build --release --locked
+      - name: 检查图标
+        # build.rs puts the icon into the exe as icon 1, which Explorer shows
+        # and GPUI loads for the window and the taskbar. The build succeeds
+        # without it too, so this opens the exe for its resources (as data,
+        # without running it) and looks. GPUI's own manifest should be there
+        # as well; its absence is only a warning, since GPUI puts it in.
+        shell: pwsh
+        run: |
+          Add-Type -Namespace FastText -Name Resources -MemberDefinition @'
+          [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+          public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+          [DllImport("kernel32.dll", SetLastError = true)]
+          public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+          '@
+          $exe = (Resolve-Path target/release/fasttext.exe).Path
+          # 2 is LOAD_LIBRARY_AS_DATAFILE.
+          $module = [FastText.Resources]::LoadLibraryExW($exe, [IntPtr]::Zero, 2)
+          if ($module -eq [IntPtr]::Zero) { throw "无法读取 $exe 的资源" }
+          # 14 is RT_GROUP_ICON, 24 RT_MANIFEST.
+          if ([FastText.Resources]::FindResourceW($module, [IntPtr]1, [IntPtr]14) -eq [IntPtr]::Zero) {
+            throw "fastText.exe 里没有 1 号图标"
+          }
+          if ([FastText.Resources]::FindResourceW($module, [IntPtr]1, [IntPtr]24) -eq [IntPtr]::Zero) {
+            Write-Output "::warning::fastText.exe 里没有 1 号 manifest（应该由 GPUI 放进去）"
+          }
+          Write-Output "fastText.exe 里有 1 号图标"
       - name: 压缩
         run: |
           mkdir fastText

@@ -2605,24 +2605,23 @@ fn the_startup_animation_can_be_switched_off_and_respects_reduced_motion(cx: &mu
     };
     let plays = |cx: &mut TestAppContext| cx.update(|cx| workspace.read(cx).startup_animation());
 
-    // It plays unless the user says otherwise; the switch is in the
+    // It does not play unless the user turns it on; the switch is in the
     // settings panel.
-    assert!(plays(cx));
-    assert!(Settings::default().startup_animation);
+    assert!(!plays(cx));
+    assert!(!Settings::default().startup_animation);
     click("settings-button", cx);
     click("settings-appearance", cx);
     // It is far down a long page.
     reveal_in_settings("startup-animation", window, cx);
     click("startup-animation", cx);
-    assert!(!plays(cx));
-    assert!(!Settings::load().startup_animation);
-    click("startup-animation", cx);
     assert!(plays(cx));
     assert!(Settings::load().startup_animation);
+    click("startup-animation", cx);
+    assert!(!plays(cx));
+    assert!(!Settings::load().startup_animation);
 
     // The page can play it at once, to see what was set, whether or not
     // it plays at startup. The settings are put away for it.
-    click("startup-animation", cx);
     reveal_in_settings("preview-startup-animation", window, cx);
     cx.update_window(window, |_, window, cx| {
         window.click("preview-startup-animation", cx)
