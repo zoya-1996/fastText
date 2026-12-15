@@ -1,0 +1,866 @@
+//! Renders the workspace offscreen and writes a PNG.
+//!
+//! ```sh
+//! cargo run --features snapshot --example snapshot -- \
+//!     docs/examples/语法速览.md out.png --mode live --dark --size 1280x860 --scroll 3
+//! ```
+//!
+//! Uses the real text system and the Metal headless renderer, so the image
+//! is what a window would show. `--mode` is `live`, `editor`, `split` or
+//! `preview`; `--scroll` is in viewport heights; `--zoom` is in steps of the
+//! zoom command; `--edit TEXT` opens the block holding the text as source in
+//! the live view; `--tab FILE` opens another document in a tab of its own, to
+//! show the tab strip; `--search TEXT` searches the document's folder for the
+//! text and shows the results in the sidebar; `--ai-service ID` chooses a
+//! service in the settings of the assistant; `--no-folder` shows the list of
+//! files with no folder open, and `--fold-open-documents` folds the open
+//! documents away under their heading; `--new-file` asks for the name of a
+//! new file in the folder; `--block-color HEX` sets the
+//! background of the block being edited, and `--choose-block-color` opens the
+//! picker for it; `--block-image FILE` uses a picture as the wallpaper of
+//! the page, and `--picture-strength N` sets how strongly it shows (0 to 1);
+//! `--type TEXT` types into the block `--edit` opened; `--settings` opens
+//! the settings panel; `--assistant` opens the assistant's panel, `--select
+//! TEXT` selects text for it to be asked about, and `--ask explain`,
+//! `summarize`, `translate` or a question asks a service that the tool
+//! plays itself, which `--ask-fails` has refuse; `--pick-picture` selects the first picture of the
+//! document in the live view, and `--picture-width N` also shows it that wide;
+//! `--check-ai` tries the model
+//! from the settings as the button there does (with `--ask`, which sets a
+//! service up); `--active` makes the window
+//! the active one, as a window in front is, which is when moving pictures
+//! move.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use fasttext::{
+    ai,
+    live::TableMenu,
+    settings::{self, BlockStyle, BodyFont, LineSpacing, Settings},
+    workspace::{SidebarTab, ViewMode, Workspace},
+};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+use gpui_kit::{test::TestWindowExt as _, *};
+
+/// What the service the tool plays answers: the kinds of Markdown an answer
+/// is likely to hold.
+const SAMPLE_ANSWER: &str = "这一段讲的是 **Markdown 的基本写法**，要点有三个：
+
+1. 标题用 `#` 开头，井号越多，级别越低。
+2. 强调有两种：*斜体*和**粗体**。
+3. 代码写在反引号里，多行的用围栏包起来：
+
+```rust
+fn main() {
+    println!(\"你好\");
+}
+```
+
+> **围栏代码块**：用三个反引号包起来的多行代码。
+";
+
+struct Options {
+    source: PathBuf,
+    output: PathBuf,
+    /// Further documents, each in a tab of its own behind the source's.
+    tabs: Vec<PathBuf>,
+    /// What to search the source's folder for.
+    search: Option<String>,
+    /// Shows the list of files with no folder open: the open documents
+    /// alone, and the way to a folder.
+    no_folder: bool,
+    /// Ask for the name of a new file in the folder.
+    new_file: bool,
+    /// The background of the block being edited, as `#RRGGBB[AA]`.
+    block_color: Option<String>,
+    /// How the block being edited is set off: `rainbow`, `starry`, `plain`
+    /// or `off`.
+    block_style: BlockStyle,
+    line_spacing: LineSpacing,
+    body_font: Option<String>,
+    /// A picture to use as the wallpaper of the page.
+    block_image: Option<PathBuf>,
+    /// How strongly it shows, from 0 to 1.
+    picture_strength: Option<f32>,
+    /// Open the picker for that background.
+    choose_block_color: bool,
+    /// What to type into the block that `edit` opened.
+    typed: Option<String>,
+    /// What to look for in the source, from the bar for that; with a `=`,
+    /// what follows it is what to put in place of a match.
+    find: Option<String>,
+    /// Opens the document as one of a folder given with `--tab`, picked in
+    /// the sidebar, and not by itself.
+    of_folder: bool,
+    fold: Vec<usize>,
+    /// Open the menu of the row or of the column of the table cell that
+    /// `edit` opened.
+    table_menu: Option<TableMenu>,
+    /// Open the settings panel.
+    settings: bool,
+    /// Open the settings on one of their pages: `appearance`,
+    /// `wallpaper`, `startup` or `assistant`.
+    settings_page: Option<&'static str>,
+    /// Open the assistant's panel.
+    assistant: bool,
+    /// Text of the document to select, for the assistant to be asked about.
+    select: Option<String>,
+    /// What to ask the assistant: `explain`, `summarize`, `translate`, or a
+    /// question.
+    ask: Option<String>,
+    /// Have the service refuse what it is asked.
+    ask_fails: bool,
+    /// Try the model from the settings, as the button there does.
+    check_ai: bool,
+    /// The service chosen in the settings of the assistant, by its ID.
+    ai_service: Option<String>,
+    /// Select the first picture of the document in the live view, and with
+    /// a width show it that wide.
+    pick_picture: Option<Option<u32>>,
+    /// Rest the pointer on the first link drawn in the live view whose
+    /// address has this in it (any link, with nothing in it).
+    hover_link: Option<String>,
+    /// Settings with an app of the user's for Feishu in them (made up).
+    feishu_app: bool,
+    /// The document as one pushed to Feishu, which can be brought back.
+    feishu_pushed: bool,
+    /// The menu of Feishu's button in the title bar open.
+    feishu_menu: bool,
+    /// All of the document selected in the live view.
+    select_all: bool,
+    /// Make the window the active one.
+    active: bool,
+    /// Play the startup animation and take the picture this many
+    /// milliseconds into it.
+    startup: Option<u64>,
+    /// A picture to play instead of the sky, and how long the animation
+    /// plays, in seconds.
+    startup_image: Option<PathBuf>,
+    startup_seconds: Option<f32>,
+    mode: ViewMode,
+    dark: bool,
+    size: (f32, f32),
+    sidebar: Option<SidebarTab>,
+    scroll: f32,
+    /// In the live view, the text whose block is opened as source.
+    edit: Option<String>,
+    /// How many steps to zoom in.
+    zoom: usize,
+    /// Switch between the light and the dark theme once the window is up,
+    /// as the title bar's switch does.
+    toggle_theme: bool,
+}
+
+fn parse_options() -> Options {
+    let mut args = std::env::args().skip(1);
+    let mut positional = Vec::new();
+    let mut options = Options {
+        source: PathBuf::new(),
+        output: PathBuf::new(),
+        tabs: Vec::new(),
+        search: None,
+        no_folder: false,
+        new_file: false,
+        block_color: None,
+        block_style: BlockStyle::default(),
+        line_spacing: LineSpacing::default(),
+        body_font: None,
+        block_image: None,
+        picture_strength: None,
+        choose_block_color: false,
+        table_menu: None,
+        typed: None,
+        find: None,
+        of_folder: false,
+        fold: Vec::new(),
+        settings: false,
+        settings_page: None,
+        assistant: false,
+        select: None,
+        ask: None,
+        ask_fails: false,
+        check_ai: false,
+        ai_service: None,
+        pick_picture: None,
+        hover_link: None,
+        feishu_app: false,
+        feishu_pushed: false,
+        feishu_menu: false,
+        select_all: false,
+        active: false,
+        startup: None,
+        startup_image: None,
+        startup_seconds: None,
+        mode: ViewMode::Live,
+        dark: false,
+        size: (1280., 860.),
+        sidebar: Some(SidebarTab::Outline),
+        scroll: 0.,
+        edit: None,
+        zoom: 0,
+        toggle_theme: false,
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().expect("the flag needs a value");
+        match arg.as_str() {
+            "--mode" => {
+                options.mode = match value().as_str() {
+                    "editor" => ViewMode::Editor,
+                    "split" => ViewMode::Split,
+                    "preview" => ViewMode::Preview,
+                    _ => ViewMode::Live,
+                }
+            }
+            "--dark" => options.dark = true,
+            "--size" => {
+                let size = value();
+                let (width, height) = size.split_once('x').expect("--size takes WIDTHxHEIGHT");
+                options.size = (width.parse().unwrap(), height.parse().unwrap());
+            }
+            "--sidebar" => {
+                options.sidebar = match value().as_str() {
+                    "files" => Some(SidebarTab::Files),
+                    "open" => Some(SidebarTab::OpenDocuments),
+                    "outline" => Some(SidebarTab::Outline),
+                    _ => None,
+                }
+            }
+            "--scroll" => options.scroll = value().parse().unwrap(),
+            "--edit" => options.edit = Some(value()),
+            "--tab" => options.tabs.push(value().into()),
+            "--search" => options.search = Some(value()),
+            "--no-folder" => options.no_folder = true,
+            "--new-file" => options.new_file = true,
+            "--block-color" => options.block_color = Some(value()),
+            "--block-style" => {
+                options.block_style = match value().as_str() {
+                    "rainbow" => BlockStyle::Rainbow,
+                    "starry" => BlockStyle::Starry,
+                    "plain" => BlockStyle::Plain,
+                    "off" => BlockStyle::Off,
+                    other => panic!("unknown block style {other}"),
+                }
+            }
+            "--line-spacing" => {
+                options.line_spacing = match value().as_str() {
+                    "compact" => LineSpacing::Compact,
+                    "regular" => LineSpacing::Regular,
+                    "loose" => LineSpacing::Loose,
+                    other => panic!("unknown line spacing {other}"),
+                }
+            }
+            // `serif`, or the name of a family.
+            "--body-font" => options.body_font = Some(value()),
+            "--block-image" => options.block_image = Some(value().into()),
+            "--picture-strength" => options.picture_strength = value().parse().ok(),
+            "--choose-block-color" => options.choose_block_color = true,
+            "--type" => options.typed = Some(value()),
+            "--find" => options.find = Some(value()),
+            "--of-folder" => options.of_folder = true,
+            // Folds a heading of the outline, by its place among the
+            // headings; given more than once, each in turn.
+            "--fold" => options.fold.push(value().parse().unwrap()),
+            "--table-menu" => {
+                options.table_menu = Some(match value().as_str() {
+                    "row" => TableMenu::Row,
+                    "column" => TableMenu::Column,
+                    other => panic!("unknown table menu {other}"),
+                })
+            }
+            "--settings" => options.settings = true,
+            "--settings-page" => {
+                options.settings = true;
+                options.settings_page = Some(match value().as_str() {
+                    "general" => "settings-general",
+                    "appearance" => "settings-appearance",
+                    "editor" => "settings-editor",
+                    "shortcuts" => "settings-shortcuts",
+                    "assistant" => "settings-assistant",
+                    "feishu" => "settings-feishu",
+                    other => panic!("unknown settings page {other}"),
+                })
+            }
+            "--assistant" => options.assistant = true,
+            "--select" => options.select = Some(value()),
+            "--ask" => options.ask = Some(value()),
+            "--ask-fails" => options.ask_fails = true,
+            "--check-ai" => options.check_ai = true,
+            "--ai-service" => options.ai_service = Some(value()),
+            "--pick-picture" => options.pick_picture = Some(None),
+            "--hover-link" => options.hover_link = Some(String::new()),
+            "--hover-link-to" => options.hover_link = Some(value()),
+            "--feishu-app" => options.feishu_app = true,
+            "--feishu-pushed" => {
+                options.feishu_app = true;
+                options.feishu_pushed = true;
+            }
+            "--select-all" => options.select_all = true,
+            "--feishu-menu" => {
+                options.feishu_app = true;
+                options.feishu_menu = true;
+            }
+            "--picture-width" => options.pick_picture = Some(value().parse().ok()),
+            "--active" => options.active = true,
+            "--startup" => options.startup = value().parse().ok(),
+            "--startup-image" => options.startup_image = Some(value().into()),
+            "--startup-seconds" => options.startup_seconds = value().parse().ok(),
+            "--zoom" => options.zoom = value().parse().unwrap(),
+            "--toggle-theme" => options.toggle_theme = true,
+            _ => positional.push(arg),
+        }
+    }
+    let mut positional = positional.into_iter();
+    options.source = positional
+        .next()
+        .expect("usage: snapshot <file.md> <out.png>")
+        .into();
+    options.output = positional
+        .next()
+        .expect("usage: snapshot <file.md> <out.png>")
+        .into();
+    options
+}
+
+fn main() {
+    let options = parse_options();
+
+    // The snapshot must not read or change the user's own settings, nor
+    // what the app keeps beside them: a directory of its own.
+    let settings_directory =
+        std::env::temp_dir().join(format!("fasttext-snapshot-{}", std::process::id()));
+    settings::use_file(settings_directory.join("settings.json"));
+    fasttext::pictures::use_trash_folder(settings_directory.join("trash"));
+    Settings {
+        view_mode: options.mode,
+        sidebar_visible: options.sidebar.is_some(),
+        sidebar_tab: options.sidebar.unwrap_or_default(),
+        editing_style: options.block_style,
+        line_spacing: options.line_spacing,
+        body_font: match options.body_font.as_deref() {
+            None => BodyFont::Default,
+            Some("serif") => BodyFont::Serif,
+            Some(_) => BodyFont::Custom,
+        },
+        body_font_family: options
+            .body_font
+            .clone()
+            .filter(|font| font != "serif")
+            .unwrap_or_default(),
+        startup_animation_image: options
+            .startup_image
+            .as_ref()
+            .and_then(|image| image.canonicalize().ok()),
+        startup_animation_seconds: options
+            .startup_seconds
+            .unwrap_or(Settings::default().startup_animation_seconds),
+        editing_background: options.block_color.clone(),
+        editing_background_image: options
+            .block_image
+            .as_ref()
+            .and_then(|image| image.canonicalize().ok()),
+        background_image_strength: options
+            .picture_strength
+            .unwrap_or(Settings::default().background_image_strength),
+        // The file list and the search need a folder; opening one also
+        // shows the sidebar.
+        folder: (!options.no_folder
+            && (matches!(
+                options.sidebar,
+                Some(SidebarTab::Files | SidebarTab::OpenDocuments)
+            ) || options.search.is_some()))
+        .then(|| options.source.canonicalize().ok())
+        .flatten()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf())),
+        feishu: fasttext::feishu::Config {
+            app_id: if options.feishu_app {
+                "cli_example".into()
+            } else {
+                String::new()
+            },
+            folder: String::new(),
+        },
+        ..Settings::default()
+    }
+    .save();
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::AllAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(fasttext::init);
+    let mode = if options.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    cx.update(|cx| Theme::change(mode, None, cx));
+
+    let (width, height) = options.size;
+    let source = options.source.clone();
+    let tabs = options.tabs.clone();
+    let of_folder = options.of_folder;
+    let (window, workspace) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let workspace = cx.new(|cx| Workspace::new(window, cx));
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_paths(tabs, window, cx);
+                        if of_folder {
+                            workspace.open_file_of_folder(source, window, cx);
+                        } else {
+                            workspace.open_paths(vec![source], window, cx);
+                        }
+                    });
+                    workspace
+                },
+            )
+        })
+        .expect("the window opens");
+
+    if options.active {
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .expect("the window updates");
+    }
+
+    // Reading the file, parsing, highlighting and image decoding all finish
+    // over a few frames.
+    let settle = |cx: &mut HeadlessAppContext| {
+        for _ in 0..6 {
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(200));
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("the window renders");
+        }
+    };
+    settle(&mut cx);
+
+    if !options.tabs.is_empty() {
+        // The files are read in the background and may arrive in any order;
+        // opening the source again brings its tab to the front.
+        let source = options.source.clone();
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_file(source, window, cx));
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(query) = &options.search {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.search_folder_for(query, window, cx);
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    for _ in 0..options.zoom {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::ZoomIn), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if !options.fold.is_empty() {
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                for heading in &options.fold {
+                    workspace.toggle_outline_fold(*heading, cx);
+                }
+            })
+        });
+        settle(&mut cx);
+    }
+
+    if options.scroll > 0. {
+        let distance = px(height * options.scroll);
+        cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.scroll_by(distance, cx)));
+        settle(&mut cx);
+    }
+
+    if let Some(needle) = &options.edit {
+        cx.update_window(window, |_, window, cx| {
+            let workspace = workspace.read(cx);
+            let offset = workspace
+                .active_document()
+                .read(cx)
+                .text(cx)
+                .find(needle.as_str())
+                .expect("--edit names text of the document");
+            workspace.active_live().clone().update(cx, |live, cx| {
+                live.edit_at(offset, fasttext::live::Caret::Document(offset), window, cx);
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let (Some(menu), Some(needle)) = (options.table_menu, &options.edit) {
+        // The handles stand 4px off the table and are 18px across.
+        let reach = px(13.);
+        let handle = cx
+            .update_window(window, |_, _, cx| {
+                let workspace = workspace.read(cx);
+                let offset = workspace
+                    .active_document()
+                    .read(cx)
+                    .text(cx)
+                    .find(needle.as_str())
+                    .expect("--edit names text of the document");
+                let live = workspace.active_live().read(cx);
+                let row = live.row_of(offset);
+                let cell = live
+                    .table_cell()
+                    .expect("--table-menu goes with --edit on a table cell");
+                let bounds = |cell| live.cell_bounds(row, cell).expect("the table is drawn");
+                match menu {
+                    TableMenu::Row => {
+                        let first = bounds((cell.0, 0));
+                        point(first.left() - reach, first.center().y)
+                    }
+                    TableMenu::Column => {
+                        let top = bounds((0, cell.1));
+                        point(top.center().x, top.top() - reach)
+                    }
+                }
+            })
+            .expect("the window updates");
+        for pressed in [true, false] {
+            cx.update_window(window, |_, window, cx| {
+                let event = if pressed {
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: handle,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    })
+                } else {
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: handle,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    })
+                };
+                window.dispatch_event(event, cx);
+            })
+            .expect("the window updates");
+        }
+        settle(&mut cx);
+    }
+
+    if let Some(typed) = &options.typed {
+        cx.update_window(window, |_, window, cx| window.input(typed, cx))
+            .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(find) = &options.find {
+        let (query, replacement) = match find.split_once('=') {
+            Some((query, replacement)) => (query, Some(replacement)),
+            None => (find.as_str(), None),
+        };
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_find(replacement.is_some(), window, cx);
+                workspace.look_for(query, window, cx);
+                if let Some(replacement) = replacement {
+                    let field = workspace.find_replacement().clone();
+                    field.update(cx, |field, cx| field.set_value(replacement, window, cx));
+                }
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(needle) = &options.select {
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            // In the live view the selection is in the block that is open.
+            let editor = match workspace.active_live().read(cx).region_editor() {
+                Some(editor) if workspace.view_mode() == ViewMode::Live => editor.clone(),
+                _ => workspace.active_document().read(cx).editor().clone(),
+            };
+            editor.update(cx, |editor, cx| {
+                let start = editor
+                    .value()
+                    .find(needle.as_str())
+                    .expect("--select names text of the document, or of the block --edit opened");
+                editor.set_selected_range(start..start + needle.len(), cx);
+            });
+        });
+        settle(&mut cx);
+    }
+
+    if let Some(ask) = &options.ask {
+        // The service is played here: nothing leaves the machine.
+        let fails = options.ask_fails;
+        let service = FakeHttpClient::create(move |_| async move {
+            let (status, body) = if fails {
+                (
+                    401,
+                    r#"{"error":{"message":"Authentication Fails, Your api key is invalid"}}"#
+                        .to_string(),
+                )
+            } else {
+                // In pieces, as a service sends it.
+                let pieces: Vec<&str> = SAMPLE_ANSWER.split_inclusive('\n').collect();
+                let mut body: String = pieces
+                    .iter()
+                    .map(|piece| {
+                        let chunk = serde_json::json!({"choices": [{"delta": {"content": piece}}]});
+                        format!("data: {chunk}\n\n")
+                    })
+                    .collect();
+                body.push_str("data: [DONE]\n\n");
+                (200, body)
+            };
+            Ok(Response::builder()
+                .status(status)
+                .body(AsyncBody::from(body))
+                .unwrap())
+        });
+        cx.update(|cx| cx.set_http_client(service));
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.choose_ai_provider("deepseek", ai::Protocol::OpenAi, window, cx);
+                workspace.set_ai_key("sk-snapshot", window, cx);
+                match ask.as_str() {
+                    "explain" => workspace.ask_assistant(ai::Task::Explain, window, cx),
+                    "summarize" => workspace.ask_assistant(ai::Task::Summarize, window, cx),
+                    "translate" => workspace.ask_assistant(ai::Task::Translate, window, cx),
+                    question => workspace.ask_question(question, window, cx),
+                }
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    } else if options.assistant {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::ToggleAssistant), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.feishu_pushed {
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                let text = workspace.active_document().read(cx).text(cx).to_string();
+                workspace.take_feishu_counterpart(
+                    fasttext::feishu::Counterpart {
+                        document: "doc1".into(),
+                        text,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        settle(&mut cx);
+    }
+
+    if options.select_all {
+        cx.update_window(window, |_, window, cx| {
+            let live = workspace.read(cx).active_live().clone();
+            live.update(cx, |live, cx| live.select_all(window, cx));
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.feishu_menu {
+        cx.update_window(window, |_, window, cx| window.click("feishu-button", cx))
+            .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.new_file {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::NewFile::HERE), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.settings {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::ToggleSettings), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(wanted) = &options.hover_link {
+        // Along the middle of each row in view, as a pointer would go, to
+        // the first place a link is drawn.
+        let live = cx.update(|cx| workspace.read(cx).active_live().clone());
+        let rows = cx.update(|cx| live.read(cx).block_count());
+        let laid_out: Vec<_> = (0..rows)
+            .filter_map(|row| cx.update(|cx| live.read(cx).row_bounds(row)))
+            .collect();
+        let found = laid_out
+            .into_iter()
+            .flat_map(|bounds| {
+                (0..200)
+                    .map(move |step| point(bounds.left() + px(step as f32 * 6.), bounds.center().y))
+            })
+            .find(|position| {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: *position,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                })
+                .expect("the window updates");
+                gpui_kit::base::text::editor_host::link_at_pointer(*position)
+                    .is_some_and(|url| url.contains(wanted.as_str()))
+            });
+        let position = found.expect("--hover-link needs a link in view");
+        // Into the link a little, as a hand would rest on it.
+        let position = point(position.x + px(8.), position.y);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(width) = options.pick_picture {
+        cx.update_window(window, |_, window, cx| {
+            let live = workspace.read(cx).active_live().clone();
+            let at = workspace
+                .read(cx)
+                .active_document()
+                .read(cx)
+                .text(cx)
+                .find("![")
+                .expect("--pick-picture needs a picture in the document");
+            live.update(cx, |live, cx| {
+                assert!(live.select_picture_at(at, window, cx));
+                if width.is_some() {
+                    live.set_picture_width(width, window, cx);
+                }
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(service) = &options.ai_service {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.choose_ai_provider(service, ai::Protocol::OpenAi, window, cx);
+                workspace.set_ai_key("sk-snapshot", window, cx);
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.check_ai {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_ai(window, cx));
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if let Some(button) = options.settings_page {
+        cx.update_window(window, |_, window, cx| window.click(button, cx))
+            .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.choose_block_color {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::ChooseEditingBackground), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    if options.toggle_theme {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(fasttext::actions::ToggleAppearance), cx);
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
+    // What moves when a block opens has come to rest in the picture: the
+    // animations run on this clock, and none of them lasts this long.
+    cx.advance_clock(Duration::from_secs(4));
+    settle(&mut cx);
+
+    if let Some(moment) = options.startup {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.play_startup_animation(window, cx)
+            });
+        })
+        .expect("the window updates");
+        // The first frame starts the animation's clock.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+        cx.advance_clock(Duration::from_millis(moment));
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+    }
+
+    if options.active {
+        // A moving picture goes on by the real clock, not the one the rest
+        // of this runs on: give it the time of a few of its frames.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(60));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("the window renders");
+        }
+    }
+
+    if let Some(at) = cx.update(|cx| workspace.read(cx).wallpaper_video_at()) {
+        // Where in the video the picture in the snapshot is from.
+        println!("wallpaper video at {at:?}");
+    }
+
+    let image = cx
+        .capture_screenshot(window)
+        .expect("offscreen rendering is available");
+    image.save(&options.output).expect("the image is written");
+    _ = std::fs::remove_dir_all(settings_directory);
+    println!(
+        "{} ({}x{})",
+        options.output.display(),
+        image.width(),
+        image.height()
+    );
+}

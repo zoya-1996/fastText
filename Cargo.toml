@@ -1,0 +1,79 @@
+[package]
+name = "fasttext"
+version = "0.1.0"
+edition = "2024"
+description = "fastText：原生 macOS Markdown 编辑器（Rust + GPUI）"
+publish = false
+
+[[bin]]
+name = "fasttext"
+path = "src/main.rs"
+
+# Renders the real workspace offscreen and writes a PNG, to check typography
+# and themes without a display.
+[[example]]
+name = "snapshot"
+required-features = ["snapshot"]
+
+[features]
+snapshot = ["gpui-kit/test-support"]
+
+[dependencies]
+anyhow = "1"
+# Decodes images embedded in a document as `data:` URLs.
+data-url = "0.3"
+futures = "0.3"
+# Softens a picture chosen as the background. The version, and the formats,
+# that gpui-kit itself decodes pictures with.
+image = "0.25.10"
+gpui-kit = { version = "=0.11.0", features = ["tree-sitter-languages"] }
+# The parser the preview itself uses; kept on the same version so the block
+# map agrees with what is rendered.
+markdown = "1.0.0"
+# LaTeX math, laid out with KaTeX's metrics and drawn as SVG outlines.
+ratex-layout = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["standalone", "embed-fonts"] }
+ratex-types = "0.1.16"
+# Video for the wallpaper and the startup animation, the same on every
+# system: OpenH264, built from its source into the app, decodes H.264 in
+# software, and re_mp4 reads the file it is in. See `src/video.rs`.
+openh264 = "0.9"
+openh264-sys2 = "0.9"
+re_mp4 = "0.6"
+# Fetches remote images for the preview; the same snapshot of Zed's client
+# that gpui-kit pins.
+reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.14" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Line diffs, for bringing back what was changed in a document pushed to
+# Feishu. Already part of the app: gpui-kit's diff view uses it, at this
+# version and with these features.
+similar = { version = "2.7", features = ["unicode"] }
+# Moves a picture's file to the system's trash, the same call on every
+# system. Without what lists and restores the trash, which nothing here does.
+trash = { version = "5.4", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
+
+# Adds to GPUI's application delegate the answer to the system asking the
+# app to quit; see `src/terminate.rs`. The version GPUI itself uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+
+# Two of gpui-kit's crates, with changes of our own (2026-12-14), in place
+# of the ones on crates.io: tree-sitter's compiled highlight queries shared
+# by every editor instead of compiled again for each, and the preview's
+# list laid out where it is looked at instead of all of it at once. What
+# was changed, and how to carry it over to a newer gpui-kit, is in
+# `vendor/README.md`.
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
+gpui-component = { path = "vendor/gpui-component" }

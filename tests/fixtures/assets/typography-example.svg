@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360">
+  <rect width="960" height="360" fill="#eef1f5"/>
+  <rect x="72" y="66" width="816" height="228" rx="18" fill="#ffffff"/>
+  <circle cx="152" cy="150" r="38" fill="#1769aa"/>
+  <rect x="218" y="116" width="424" height="24" rx="12" fill="#24262b"/>
+  <rect x="218" y="164" width="570" height="16" rx="8" fill="#a8abb2"/>
+  <rect x="218" y="200" width="484" height="16" rx="8" fill="#dfe1e5"/>
+  <text x="72" y="332" fill="#676b73" font-family="-apple-system, sans-serif" font-size="18">
+    fastText typography fixture
+  </text>
+</svg>
