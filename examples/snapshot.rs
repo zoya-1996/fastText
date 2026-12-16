@@ -331,6 +331,16 @@ fn main() {
         std::env::temp_dir().join(format!("fasttext-snapshot-{}", std::process::id()));
     settings::use_file(settings_directory.join("settings.json"));
     fasttext::pictures::use_trash_folder(settings_directory.join("trash"));
+    // A picture for the wallpaper or the startup animation is used as the
+    // app uses one: a copy kept beside the settings, with the pictures made
+    // of it there too, and nothing written beside the file given.
+    let keep = |picture: &Option<PathBuf>| {
+        picture.as_ref().map(|picture| {
+            fasttext::backdrop::store(picture, &settings_directory)
+                .expect("the picture can be used")
+        })
+    };
+    let (startup_image, block_image) = (keep(&options.startup_image), keep(&options.block_image));
     Settings {
         view_mode: options.mode,
         sidebar_visible: options.sidebar.is_some(),
@@ -347,18 +357,12 @@ fn main() {
             .clone()
             .filter(|font| font != "serif")
             .unwrap_or_default(),
-        startup_animation_image: options
-            .startup_image
-            .as_ref()
-            .and_then(|image| image.canonicalize().ok()),
+        startup_animation_image: startup_image,
         startup_animation_seconds: options
             .startup_seconds
             .unwrap_or(Settings::default().startup_animation_seconds),
         editing_background: options.block_color.clone(),
-        editing_background_image: options
-            .block_image
-            .as_ref()
-            .and_then(|image| image.canonicalize().ok()),
+        editing_background_image: block_image,
         background_image_strength: options
             .picture_strength
             .unwrap_or(Settings::default().background_image_strength),

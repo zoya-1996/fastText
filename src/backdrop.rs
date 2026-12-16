@@ -1,12 +1,11 @@
-//! The picture a user chose as the wallpaper of their documents: the copy
-//! the app keeps of it, and a softened version of it. The picture may be a
-//! video, of which a still is kept as well.
+//! The picture a user chose as the wallpaper of their documents, or to play
+//! when the app starts: the copy the app keeps of it, and a softened version
+//! of it. The picture may be a video, of which a still is kept as well.
 //!
-//! The wallpaper shows the whole picture, fitted into the page rather than
-//! cut to it. A picture seldom has the shape of the page, so it leaves bands
-//! of the page beside it; those are filled with the softened version, the
-//! picture blurred until only its colors are left, which continues it to the
-//! edges without repeating or stretching anything recognizable.
+//! The picture fills the window, cut where its shape differs from the
+//! window's; nothing is put in bands beside it. The softened version, the
+//! picture blurred until only its colors are left, is what the frosted
+//! glass behind the block being edited over a wallpaper is made of.
 
 use std::path::{Path, PathBuf};
 

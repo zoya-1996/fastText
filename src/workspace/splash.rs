@@ -21,7 +21,7 @@ use gpui_kit::component::{
     notification::Notification,
     slider::{SliderEvent, SliderState},
 };
-use gpui_kit::{assets::IconName, prelude::FluentBuilder as _, *};
+use gpui_kit::{assets::IconName, *};
 
 use super::{Workspace, report_error};
 use crate::{backdrop, live::rainbow, settings::Settings, sky, video};
@@ -57,12 +57,11 @@ fn progress(at: f32, part: (f32, f32)) -> f32 {
     1. - (1. - linear).powi(3)
 }
 
-/// A picture of the user's own to play instead of the sky, with its
-/// softened version if that is there.
+/// A picture of the user's own to play instead of the sky: the copy the
+/// app keeps of it.
 #[derive(Clone)]
 struct Picture {
     sharp: Arc<Path>,
-    soft: Option<Arc<Path>>,
 }
 
 /// The animation, as a view of its own: what moves in it is redrawn every
@@ -172,9 +171,8 @@ fn sky_frame(at: f32, backdrop: Background, foreground: Hsla, gold: Hsla) -> Any
         .into_any_element()
 }
 
-/// The user's picture, `at` so many seconds of `length`: whole, as the
-/// wallpaper is, over its softened version, and growing a little all the
-/// while.
+/// The user's picture, `at` so many seconds of `length`: filling the
+/// window, as the wallpaper does, and growing a little all the while.
 fn picture_frame(
     at: f32,
     length: f32,
@@ -189,22 +187,22 @@ fn picture_frame(
     } else {
         DRIFT * (at / length).clamp(0., 1.)
     };
-    let whole = |picture: Img| {
+    let filling = |picture: Img| {
         picture
             .absolute()
             .top(relative(-grown / 2.))
             .left(relative(-grown / 2.))
             .w(relative(1. + grown))
             .h(relative(1. + grown))
-            .object_fit(ObjectFit::Contain)
+            .object_fit(ObjectFit::Cover)
     };
-    let sharp = match playing {
-        Some(Some(frame)) => whole(img(frame.clone())).into_any_element(),
+    let shown = match playing {
+        Some(Some(frame)) => filling(img(frame.clone())).into_any_element(),
         // Its still, until the first picture has been decoded.
-        Some(None) => whole(img(backdrop::still_path(&picture.sharp))).into_any_element(),
+        Some(None) => filling(img(backdrop::still_path(&picture.sharp))).into_any_element(),
         // Named, or a moving picture would stay at its first frame; see
         // `Workspace::render_backdrop`.
-        None => whole(img(picture.sharp.clone()))
+        None => filling(img(picture.sharp.clone()))
             .id("startup-picture-frames")
             .into_any_element(),
     };
@@ -213,22 +211,7 @@ fn picture_frame(
         .test_support()
         // The window is not seen through a picture that has gaps.
         .child(layer().bg(page))
-        .child(
-            layer()
-                .opacity(coming)
-                .overflow_hidden()
-                .when_some(picture.soft.clone(), |this, soft| {
-                    this.child(
-                        img(soft)
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
-                    )
-                })
-                .child(sharp),
-        )
+        .child(layer().opacity(coming).overflow_hidden().child(shown))
         .into_any_element()
 }
 
@@ -351,13 +334,7 @@ impl Workspace {
             .startup_image
             .clone()
             .filter(|sharp| sharp.is_file())
-            .map(|sharp| {
-                let soft = backdrop::soft_path(&sharp);
-                Picture {
-                    soft: soft.is_file().then(|| Arc::from(soft)),
-                    sharp,
-                }
-            });
+            .map(|sharp| Picture { sharp });
         let splash = cx.new(|cx| Splash::new(length, picture, cx));
         self._splash = Some(cx.subscribe_in(
             &splash,

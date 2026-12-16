@@ -218,8 +218,8 @@ pub struct Workspace {
     block_style: BlockStyle,
     /// The picture chosen as the background: the copy the app keeps of it.
     editing_image: Option<Arc<Path>>,
-    /// Its softened version, which fills what the picture leaves of the
-    /// page; see [`backdrop`].
+    /// Its softened version, which the block being edited is a frosted
+    /// glass of; see [`backdrop`].
     soft_image: Option<Arc<Path>>,
     /// What plays the picture, where it is a video.
     wallpaper_video: Option<video::Player>,
@@ -699,10 +699,11 @@ impl Workspace {
     }
 
     /// The chosen picture as the wallpaper of the window, under the sidebar,
-    /// the tabs and the document alike. All of it is shown: it is fitted
-    /// into the window, not cut to it, and what it leaves is filled with its
-    /// softened version, so that no bare band is left beside it. It stays
-    /// put while the text scrolls.
+    /// the tabs and the document alike. It fills the window: where the
+    /// picture's shape differs from the window's, what reaches past the
+    /// window is cut off, the same on both sides, rather than leaving bands
+    /// beside the picture with nothing of it to show. It stays put while
+    /// the text scrolls.
     ///
     /// What lies over it thins its own color to let it show; see
     /// [`Self::page_surface`] and [`Self::chrome_surface`].
@@ -715,7 +716,6 @@ impl Workspace {
             retired.release(window);
         }
         let picture = self.editing_image.clone()?;
-        let soft = self.soft_image.clone()?;
         let layer = || div().absolute().top_0().left_0().size_full();
         // A video goes on while the window is the one in front, and stands
         // still behind another or where less motion is asked for, as a
@@ -728,22 +728,22 @@ impl Workspace {
             }
             player.picture()
         });
-        let whole = |picture: Img| {
+        let filling = |picture: Img| {
             picture
                 .absolute()
                 .top_0()
                 .left_0()
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .object_fit(ObjectFit::Cover)
         };
-        let sharp = match playing {
-            Some(Some(frame)) => whole(img(frame)).into_any_element(),
+        let shown = match playing {
+            Some(Some(frame)) => filling(img(frame)).into_any_element(),
             // Its still, until the first picture has been decoded.
-            Some(None) => whole(img(backdrop::still_path(&picture))).into_any_element(),
+            Some(None) => filling(img(backdrop::still_path(&picture))).into_any_element(),
             // Named, which is what lets a moving picture move: GPUI keeps
             // which frame it is at under the element's name, and one
             // without a name stays at its first.
-            None => whole(img(picture))
+            None => filling(img(picture))
                 .id("wallpaper-picture")
                 .into_any_element(),
         };
@@ -751,15 +751,8 @@ impl Workspace {
             layer()
                 .id("page-backdrop")
                 .test_support()
-                .child(
-                    img(soft)
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .child(sharp),
+                .overflow_hidden()
+                .child(shown),
         )
     }
 
