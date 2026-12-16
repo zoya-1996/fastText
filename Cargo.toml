@@ -2,7 +2,9 @@
 name = "fasttext"
 version = "0.1.0"
 edition = "2024"
-description = "fastText：原生 macOS Markdown 编辑器（Rust + GPUI）"
+description = "fastText：快的 Markdown 编辑器（Rust + GPUI）"
+license = "MIT"
+repository = "https://github.com/zoya-1996/fastText"
 publish = false
 
 [[bin]]

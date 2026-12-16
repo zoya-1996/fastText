@@ -143,7 +143,9 @@ jobs:
         run: |
           mkdir fastText
           cp target/release/fasttext.exe fastText/fastText.exe
-          cp README.md fastText/
+          cp README.md LICENSE fastText/
+          mkdir fastText/docs
+          cp docs/guide.md fastText/docs/
           7z a -tzip "fastText-${{ steps.version.outputs.version }}-windows-x64.zip" fastText
       - uses: actions/upload-artifact@v7
         with:
@@ -185,7 +187,9 @@ jobs:
         run: |
           mkdir fastText
           cp target/release/fasttext fastText/fasttext
-          cp README.md fastText/
+          cp README.md LICENSE fastText/
+          mkdir fastText/docs
+          cp docs/guide.md fastText/docs/
           tar -czf "fastText-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz" fastText
       - uses: actions/upload-artifact@v7
         with:

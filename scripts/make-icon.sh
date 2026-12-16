@@ -20,5 +20,9 @@ done
 iconutil --convert icns --output "$root/resources/AppIcon.icns" "$iconset"
 echo "resources/AppIcon.icns"
 
+# The icon at the top of README.md.
+sips -z 256 256 "$work/icon.png" --out "$root/docs/images/icon.png" >/dev/null
+echo "docs/images/icon.png"
+
 swift "$root/scripts/make-icon.swift" --windows "$root/resources/AppIcon.ico"
 echo "resources/AppIcon.ico"

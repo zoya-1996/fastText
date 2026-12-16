@@ -75,7 +75,7 @@ main.rs ──→ lib.rs（启动、窗口、菜单、Finder 打开文件）
 ## 3. 可读性与一致性
 
 - 类型和函数名写完整语义；小类型、单一职责，避免超大视图。
-- 文档注释和代码注释用英文，界面文案用中文，`README.md`、`AGENTS.md`、`docs/` 用中文。
+- 文档注释和代码注释用英文，界面文案用中文，`README.md`、`CONTRIBUTING.md`、`AGENTS.md`、`docs/` 用中文。用户看得到的功能、快捷键、设置和已知限制写进使用说明 `docs/guide.md`；README 只放概览、下载和构建（2026-12-16 起，原来写在 README 里的说明整段搬了过去），怎么构建、测试、打包写在 `CONTRIBUTING.md`。
 - 界面更新在主线程；文件读写和文件夹扫描用 `cx.background_spawn`；预览刷新有 debounce。几百字节的设置文件是例外，同步读写。
 - 使用 `gpui-kit` 的 API 前先在它的源码里确认签名（`~/.cargo/registry/src/*/gpui-*`），不要凭印象或照搬旧版 GPUI 的写法。其中 `gpui-base` 和 `gpui-component` 两个包用的是仓库里 `vendor/` 下改过的拷贝（2026-12-14，`Cargo.toml` 的 `[patch.crates-io]`），看这两个包的源码要看 `vendor/`。改动只有几处，每处标了 `fastText:`，清单和升级时怎么办在 `vendor/README.md`。不要顺手改 `vendor/` 里别的东西；确实要改，先说明为什么不能在 fastText 自己的代码里做，改完记进 `vendor/README.md`，并配一个去掉改动就会失败的测试。已经踩过的坑：
   - `ResizablePanelGroup::children` 是替换而不是追加。
@@ -127,7 +127,7 @@ main.rs ──→ lib.rs（启动、窗口、菜单、Finder 打开文件）
 - 带 `test_support()` 的元素不要把具体类型写进函数签名：测试用的构建里它是 `Observed<…>`，平常的构建里不是，`cargo build` 过了 `cargo test` 才报错。返回 `AnyElement` 或 `impl IntoElement`，改完结构跑 `cargo test --no-run`。
 - 在引入 `gpui_kit::*` 的模块里写单元测试，要在测试模块里 `use core::prelude::v1::test;`，否则 `#[test]` 会解析成 GPUI 的测试宏。
 - 联网用 `cx.http_client()`（应用启动时装的那一个），在 `cx.background_spawn` 里读。不要为某个功能再引入一个 HTTP 客户端。测试里用 `gpui_kit::http_client::FakeHttpClient` 顶替它，见 `tests/assistant.rs` 的 `Service`。带着密钥的请求不跟随重定向（`RedirectPolicy::NoFollow`，见 `ai/request.rs` 的 `authorized`）：客户端默认会跟，跨主机时也不会去掉 `x-api-key`。
-- 新依赖先评估 macOS、Windows、arm64、x86_64、启动成本、二进制体积、维护状态和可移除性。改依赖本身的代码（像 `vendor/` 那样拷一份进来改）是更重的决定，要先问用户：以后每次升级都要把改动重做一遍。跨模块改动先说明新的依赖方向。构建现在需要 C++ 编译器（`openh264` 从源码编译）；在 Windows 上还要 Windows SDK 里的 `rc.exe`（GPUI 放 manifest、`build.rs` 放图标都用它）。
+- 新依赖先评估 macOS、Windows、arm64、x86_64、启动成本、二进制体积、维护状态、可移除性和许可证：fastText 以 MIT 许可证发布（2026-12-16，`LICENSE`），依赖要是 MIT、Apache-2.0、BSD、ISC、Zlib 这类宽松许可证，不引入 GPL 这类要求整个应用跟着用同一许可证的。改依赖本身的代码（像 `vendor/` 那样拷一份进来改）是更重的决定，要先问用户：以后每次升级都要把改动重做一遍。跨模块改动先说明新的依赖方向。构建现在需要 C++ 编译器（`openh264` 从源码编译）；在 Windows 上还要 Windows SDK 里的 `rc.exe`（GPUI 放 manifest、`build.rs` 放图标都用它）。
 - Windows 的 exe 里放什么由 `build.rs` 和 `resources/fastText.rc` 定，现在只有图标（2026-12-15）。图标必须是 1 号：资源管理器显示的是它，GPUI 给窗口和任务栏载入的也是 1 号图标（`LoadImageW` 取资源 1），换个编号就什么都不显示。不要在 `fastText.rc` 里放 manifest：GPUI（`gpui-pre` 的 `windows-manifest`）自己放了 1 号 manifest（DPI 感知、对话框要用的通用控件 6），再放一份，链接时报资源重复。这些在这台 Mac 上编译不到，改了之后看 CI 的 Windows 任务里“检查图标”那一步。图标本身改了画法要重新跑 `scripts/make-icon.sh`，`cargo test --test icon` 检查 `.ico` 的结构。
 
 ## 4. 验证
