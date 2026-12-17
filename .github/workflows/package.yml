@@ -1,24 +1,25 @@
 # Builds fastText for macOS, Windows and Linux.
 #
 # Runs when a tag starting with "v" is pushed (for example v0.1.0), and when
-# started by hand from the Actions page. Pushing a tag also collects the
-# packages into a draft release; a run started by hand only leaves them as
-# artifacts of the run, also when it is started from a tag.
+# started by hand from the Actions page. A pushed tag collects the packages
+# into a draft release. A run started by hand leaves them as artifacts of the
+# run, unless "放进 Releases" is ticked: then it makes the same draft, for the
+# version in Cargo.toml, and puts that version's tag on the commit it built.
+# scripts/ci-version.sh decides the version and whether there is a release.
 #
 # A release that has been published is never touched again: its files are
-# what people have downloaded. Running the workflow for its tag once more
-# fails at the last step. Until it is published, a draft's files are replaced
-# by a new run.
+# what people have downloaded. A run for a published version fails at once,
+# before building anything. Until it is published, a draft's files are
+# replaced by a new run for its version, and a run started by hand moves the
+# tag to the commit it built.
 #
 # macOS is the platform the app is written and tested for. The Windows and
-# Linux jobs are experimental: the code has not been adapted to them (the
-# shortcuts are on the Command key, the menus are the macOS menu bar), and
-# these jobs are how to find out whether it builds there at all. They do not
-# hold a release back.
+# Linux jobs are experimental: they build (first on 2026-12-17), but the app
+# has not been tried there, and the code is not adapted to them yet (the
+# menus are the macOS menu bar). They do not hold a release back.
 #
-# It does not run on every push: the build takes a while on three systems,
-# and macOS runners are billed at ten times the minutes in private
-# repositories.
+# It does not run on every push: each of the three builds takes ten to
+# fifteen minutes.
 
 name: 打包
 
@@ -26,6 +27,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release:
+        description: "放进 Releases（建一个草稿，检查后自己点发布）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,8 +50,39 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  version:
+    name: 版本号
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: 版本号
+        id: version
+        env:
+          # Empty for a pushed tag, "true" or "false" for a run started by hand.
+          RELEASE: ${{ inputs.release }}
+        run: sh scripts/ci-version.sh >> "$GITHUB_OUTPUT"
+      - name: 检查版本还没发布
+        # The release job would refuse a published version too, but only
+        # after every build; this says so before them. A draft is no
+        # obstacle, and may not even be visible to this read-only token.
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq .isDraft 2> /dev/null) && [ "$draft" != "true" ]; then
+            echo "::error::$TAG 已经发布，不再改动它的文件。要发布新的包，先把 Cargo.toml 里的版本号改大。"
+            exit 1
+          fi
+          echo "这次打的包放进 $TAG 的草稿"
+
   test:
     name: 测试
+    needs: version
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -62,13 +99,11 @@ jobs:
 
   macos:
     name: macOS（通用）
+    needs: version
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - name: 版本号
-        id: version
-        run: sh scripts/ci-version.sh >> "$GITHUB_OUTPUT"
       - name: 安装 Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -84,7 +119,7 @@ jobs:
         # signature. The artifact upload alone would drop the permissions.
         run: |
           ditto -c -k --sequesterRsrc --keepParent dist/fastText.app \
-            "fastText-${{ steps.version.outputs.version }}-macos-universal.zip"
+            "fastText-${{ needs.version.outputs.version }}-macos-universal.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: fastText-macos
@@ -93,6 +128,7 @@ jobs:
 
   windows:
     name: Windows（试验）
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -101,9 +137,6 @@ jobs:
       AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@v7
-      - name: 版本号
-        id: version
-        run: sh scripts/ci-version.sh >> "$GITHUB_OUTPUT"
       - name: 安装 Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -146,7 +179,7 @@ jobs:
           cp README.md LICENSE fastText/
           mkdir fastText/docs
           cp docs/guide.md fastText/docs/
-          7z a -tzip "fastText-${{ steps.version.outputs.version }}-windows-x64.zip" fastText
+          7z a -tzip "fastText-${{ needs.version.outputs.version }}-windows-x64.zip" fastText
       - uses: actions/upload-artifact@v7
         with:
           name: fastText-windows
@@ -155,14 +188,12 @@ jobs:
 
   linux:
     name: Linux（试验）
+    needs: version
     # The oldest image on offer, so that the binary runs on older systems too.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - name: 版本号
-        id: version
-        run: sh scripts/ci-version.sh >> "$GITHUB_OUTPUT"
       - name: 安装系统库
         # What the window, keyboard and font crates link against, and the
         # tools one dependency builds its C code with.
@@ -190,7 +221,7 @@ jobs:
           cp README.md LICENSE fastText/
           mkdir fastText/docs
           cp docs/guide.md fastText/docs/
-          tar -czf "fastText-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz" fastText
+          tar -czf "fastText-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz" fastText
       - uses: actions/upload-artifact@v7
         with:
           name: fastText-linux
@@ -201,19 +232,21 @@ jobs:
     name: 发布草稿
     # Waits for every package, but needs only the tests and the macOS one:
     # an experimental platform failing to build leaves its package out.
-    needs: [test, macos, windows, linux]
-    # Only for a tag that was pushed: a run started by hand, from whatever
-    # it was started, changes no release.
+    needs: [version, test, macos, windows, linux]
+    # Only when the version job named a tag: one was pushed, or a run
+    # started by hand was asked to put its packages into Releases.
     if: >-
       ${{ !cancelled()
-          && github.event_name == 'push'
-          && github.ref_type == 'tag'
+          && needs.version.outputs.tag != ''
           && needs.test.result == 'success'
           && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        # Only a run started by hand pushes the tag, which needs the commit.
+        if: github.event_name == 'workflow_dispatch'
       - uses: actions/download-artifact@v8
         with:
           path: packages
@@ -223,24 +256,38 @@ jobs:
         # A draft: it is published from the Releases page once looked over.
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           ls -l packages
-          if draft=$(gh release view "$GITHUB_REF_NAME" \
-              --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
-            # There is a release for this tag already. While it is a draft,
-            # running the workflow again replaces its files. Once published,
-            # they are what has been downloaded, and stay as they are.
+          existing=false
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq .isDraft 2> /dev/null); then
+            # There is a release for this version already. While it is a
+            # draft, this run replaces its files. Once published, they are
+            # what has been downloaded, and stay as they are.
             if [ "$draft" != "true" ]; then
-              echo "::error::$GITHUB_REF_NAME 已经发布，不再改动它的文件。要发布新的包，请用新的版本号打标签。"
+              echo "::error::$TAG 已经发布，不再改动它的文件。要发布新的包，先把 Cargo.toml 里的版本号改大。"
               exit 1
             fi
-            gh release upload "$GITHUB_REF_NAME" packages/* \
+            existing=true
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # The tag goes on the commit this run built, moved there if an
+            # earlier run put it elsewhere. Pushed with the workflow's own
+            # token, it starts no run of its own; and publishing the draft
+            # finds the tag already there, so that starts none either.
+            git tag --force "$TAG" "$GITHUB_SHA"
+            git push --force origin "refs/tags/$TAG"
+          fi
+          if [ "$existing" = "true" ]; then
+            gh release upload "$TAG" packages/* \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
           else
-            gh release create "$GITHUB_REF_NAME" packages/* \
+            gh release create "$TAG" packages/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "fastText ${GITHUB_REF_NAME#v}" \
+              --title "fastText ${TAG#v}" \
               --generate-notes \
-              --draft
+              --draft \
+              --verify-tag
           fi
