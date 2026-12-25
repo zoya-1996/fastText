@@ -145,7 +145,8 @@ fastText/
 ├── examples/snapshot.rs   # 离屏截图工具
 ├── vendor/                # 改过几处的 gpui-kit 组件（gpui-base、gpui-component），见 vendor/README.md
 ├── tests/                 # UI 集成测试与 Markdown 样例
-└── docs/                  # 使用说明（guide.md）、架构说明、示例文档、README 里的图片
+├── docs/                  # 使用说明（guide.md）、架构说明、示例文档、README 里的图片
+└── site/                  # 宣传网站（Next.js 静态导出），截图由 site/scripts/make-shots.sh 用截图工具生成，见 site/README.md
 ```
 
 模块职责和依赖方向见[架构说明](docs/architecture.md)，开发约定见 [AGENTS.md](AGENTS.md)。
