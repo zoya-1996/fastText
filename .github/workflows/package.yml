@@ -2,9 +2,10 @@
 #
 # Runs when a tag starting with "v" is pushed (for example v0.1.0), and when
 # started by hand from the Actions page. A pushed tag collects the packages
-# into a draft release. A run started by hand leaves them as artifacts of the
-# run, unless "放进 Releases" is ticked: then it makes the same draft, for the
-# version in Cargo.toml, and puts that version's tag on the commit it built.
+# into a draft release. A run started by hand makes the same draft, for the
+# version in Cargo.toml, and puts that version's tag on the commit it built;
+# with "放进 Releases" unticked (it is ticked to begin with, 2026-12-21) it
+# leaves them as artifacts of the run instead.
 # scripts/ci-version.sh decides the version and whether there is a release.
 #
 # A release that has been published is never touched again: its files are
@@ -29,9 +30,9 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "放进 Releases（建一个草稿，检查后自己点发布）"
+        description: "放进 Releases（建一个草稿，检查后自己点发布；只想试打一个包就去掉）"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
