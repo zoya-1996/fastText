@@ -654,7 +654,7 @@ COST_TIMES=150 cargo test --release --test live what_a_view_costs_the_first_time
 - 文档有未保存的修改：一定先问。保留修改还是载入磁盘上的版本，丢的是哪一边只有用户能定。同一篇文档只问一次，问着的时候文件再变、再被看到，不会弹第二个框（`asking_about_disk`）。
 - 保存之前（`settle_with_disk`）：文件被别处改过就问“覆盖、载入磁盘上的版本、取消”。自动保存走的是同一条路，所以不会悄悄盖掉别处的改动。
 - 文档自己正在写文件的时候不看（`Document::writing`），否则会把自己写了一半的文件当成别人改的。
-- 文件被删掉时什么都不做：文档还在，保存会重新写出这个文件。
+- 文件不在原处了（2026-12-22，之前什么都不做，保存时又写回去）：`Document::gone_from_disk` 先在原来的文件夹里找同一个文件（`DiskStamp` 里记着磁盘号和 inode，只在 Unix 上有），找到了就是改名，文档跟过去（`moved_to`，飞书的记录也跟着挪）；找不到就是删了，隔一秒（`GONE_FOR`）再看一次，别的编辑器“先删后写”的保存方式会让文件消失一瞬间。确实删了：没有未保存修改的按 `Leave::List` 关掉，右上角说一声；有的留着，`Document::gone` 置上，标签页和列表里名字划线，自动保存跳过它（`save_what_has_a_file`），用户按 `⌘S` 写回去之后清掉。文件所在的文件夹也不在了（`Gone::FolderAway`：移动硬盘、网络盘断开，整个文件夹改名或移走）时不当作删除：什么都不关，只把 `Document::gone` 置成它，名字照样划线，提示换成“找不到它所在的文件夹”；之后再看时文件在了，就清掉（两种都是）。“文件”一栏里没有标签页的文件也看，删了就从列表去掉（`drop_shelved`），文件夹也不在的留着（`document::is_deleted`）。窗口回到前台时顺带重新扫一遍文件夹（`Sidebar::refresh`，扫描有上限）。测试是 `tests/workspace.rs` 的 `a_file_deleted_or_renamed_elsewhere_is_followed_here` 和 `documents_whose_folder_is_gone_for_a_while_stay_open`（把文件夹改名再改回来；不分这一种时它会失败，2026-12-22）。
 
 ### 上次打开的文档
 

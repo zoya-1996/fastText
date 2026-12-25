@@ -201,6 +201,10 @@ pub struct Workspace {
     /// The documents the user is being asked about, whose file something
     /// else wrote; see [`disk`].
     asking_about_disk: HashSet<EntityId>,
+    /// The documents, and the files of the list without a tab (by their
+    /// places), whose files are being looked for where they went.
+    looking_where_gone: HashSet<EntityId>,
+    shelved_looked_for: HashSet<u64>,
     /// Looks at the files of the open documents, now and again and when
     /// the window comes to the front.
     _disk_poll: Task<()>,
@@ -307,6 +311,9 @@ impl Workspace {
         let _activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check_disk(window, cx);
+                // Coming back from the file manager, files may have come
+                // and gone there.
+                this.sidebar.refresh(cx);
             }
         });
         let _disk_poll = cx.spawn_in(window, async move |this, cx| {
@@ -355,6 +362,8 @@ impl Workspace {
             line_endings: settings.line_endings,
             reload_changed_files: settings.reload_changed_files,
             asking_about_disk: HashSet::default(),
+            looking_where_gone: HashSet::default(),
+            shelved_looked_for: HashSet::default(),
             _disk_poll,
             _activation,
             remote_images: settings.remote_images,

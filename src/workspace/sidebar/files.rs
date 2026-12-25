@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::ui::{row_close, unsaved_dot};
-use crate::workspace::Leave;
+use crate::workspace::{
+    Leave,
+    chrome::{whole_name, with_gone},
+};
 
 /// What the rows of the list are grouped by, for the button the pointer
 /// brings out on each.
@@ -116,9 +119,11 @@ impl Workspace {
             if open.of_folder {
                 continue;
             }
-            let (title, is_dirty) = {
+            let (title, is_dirty, whole, is_gone) = {
                 let document = open.document.read(cx);
-                (document.title(), document.is_dirty())
+                let title = document.title();
+                let whole = with_gone(whole_name(&title, document.path()), document.gone());
+                (title, document.is_dirty(), whole, document.is_gone())
             };
             let field = rename_field
                 .take_if(|(renamed, _)| renamed == &open.document)
@@ -127,8 +132,16 @@ impl Workspace {
             let document = open.document.clone();
             let (close_target, menu_target) = (document.clone(), document.clone());
             let id = document.entity_id();
-            let name =
-                field.unwrap_or_else(|| div().flex_1().truncate().child(title).into_any_element());
+            let name = field.unwrap_or_else(|| {
+                div()
+                    .id(("open-document-name", id))
+                    .flex_1()
+                    .truncate()
+                    .when(is_gone, |this| this.line_through())
+                    .child(title)
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                    .into_any_element()
+            });
             let remove = row_close(("close-open-document", id), ROW, cx).on_click(cx.listener(
                 move |this, _, window, cx| {
                     // Out of the list, and its tab with it; not shown first.
@@ -180,10 +193,13 @@ impl Workspace {
             .iter()
             .map(|shelved| {
                 let place = shelved.place;
+                let whole = whole_name(&shelved.name, shelved.path.as_deref());
                 let name = div()
+                    .id(("shelved-document-name", place as usize))
                     .flex_1()
                     .truncate()
                     .child(shelved.name.clone())
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
                     .into_any_element();
                 let remove = row_close(("remove-shelved-document", place as usize), ROW, cx)
                     .on_click(cx.listener(move |this, _, window, cx| {

@@ -5538,5 +5538,224 @@ fn a_key_selects_the_paragraph_the_caret_is_in(cx: &mut TestAppContext) {
             .selected_range()
     });
     let start = text_of_note.find("第一行").unwrap();
-    assert_eq!(selected, start..text_of_note.find("第二行").unwrap() + "第二行".len());
+    assert_eq!(
+        selected,
+        start..text_of_note.find("第二行").unwrap() + "第二行".len()
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_after_the_file_was_taken_from_disk_is_undone_as_it_was(cx: &mut TestAppContext) {
+    // Taken from disk, the text was put in the editor without a change of
+    // its own: what the next change replaced was then read from the text
+    // as it had been before, at places within its characters, and the app
+    // quit (2026-12-21, a pull from Feishu after the file was rewritten).
+    let scratch = Scratch::new("disk-then-change");
+    let path = scratch.file("note.md", "一二三四五六七八九十\n");
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    open(&path, &workspace, window, cx);
+    std::fs::write(&path, "ab一二三\n").unwrap();
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三\n");
+
+    // A change made the way a pull makes one, at a place that is within a
+    // character of the text before.
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let document = workspace.active_document().clone();
+            document.update(cx, |document, cx| {
+                document.take_text("ab一二三22\n", window, cx);
+            });
+        });
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三22\n");
+    dispatch(gpui_kit::component::input::Undo, window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三\n");
+}
+
+#[gpui_kit::test]
+fn a_file_deleted_or_renamed_elsewhere_is_followed_here(cx: &mut TestAppContext) {
+    // Deleted in the file manager, a file stayed open here, and a save
+    // wrote it back (2026-12-22).
+    let scratch = Scratch::new("gone");
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    let [a, b, d, c] = ["a.md", "b.md", "d.md", "c.md"].map(|name| scratch.file(name, name));
+    for path in [&a, &b, &d] {
+        open(path, &workspace, window, cx);
+    }
+    // d is in the list of files without a tab.
+    dispatch(CloseDocument, window, cx);
+    open(&c, &workspace, window, cx);
+    let listed = |cx: &mut TestAppContext| -> Vec<(String, bool)> {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .listed_files(cx)
+                .into_iter()
+                .map(|(name, open)| (name.to_string(), open))
+                .collect()
+        })
+    };
+    let named = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
+        names
+            .iter()
+            .map(|(name, open)| (name.to_string(), *open))
+            .collect()
+    };
+    assert_eq!(
+        listed(cx),
+        named(&[
+            ("a.md", true),
+            ("b.md", true),
+            ("d.md", false),
+            ("c.md", true)
+        ])
+    );
+    // Looked at as the window does now and again, and given the moment a
+    // file deleted is given to come back.
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(window, cx);
+    };
+    let notes = |cx: &mut TestAppContext| {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(window, |_, window, cx| window.notifications(cx).len())
+            .unwrap()
+    };
+
+    // Taken away for a moment and put back, as a file written anew is:
+    // nothing happens.
+    std::fs::remove_file(&b).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+    })
+    .unwrap();
+    settle(window, cx);
+    std::fs::write(&b, "b.md").unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    settle(window, cx);
+    assert_eq!(cx.update(|cx| workspace.read(cx).document_count()), 3);
+
+    // Renamed in its folder, the document goes with it.
+    if cfg!(unix) {
+        std::fs::rename(&a, scratch.dir().join("a2.md")).unwrap();
+        look(cx);
+        assert_eq!(
+            listed(cx),
+            named(&[
+                ("a2.md", true),
+                ("b.md", true),
+                ("d.md", false),
+                ("c.md", true)
+            ])
+        );
+        assert_eq!(notes(cx), 0);
+    } else {
+        std::fs::remove_file(&a).unwrap();
+        look(cx);
+    }
+
+    // Deleted, with nothing unsaved: closed, and out of the list, and said.
+    std::fs::remove_file(&b).unwrap();
+    look(cx);
+    assert!(!listed(cx).iter().any(|(name, _)| name == "b.md"));
+    assert_eq!(notes(cx), 1);
+
+    // A file of the list without a tab, deleted, leaves the list.
+    std::fs::remove_file(&d).unwrap();
+    look(cx);
+    assert!(!listed(cx).iter().any(|(name, _)| name == "d.md"));
+
+    // Deleted, with changes here: the document stays, marked, and the file
+    // is not written back by itself; a save puts it back.
+    type_text("mine ", window, cx);
+    std::fs::remove_file(&c).unwrap();
+    look(cx);
+    assert!(listed(cx).contains(&("c.md".to_string(), true)));
+    let is_gone = |cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).active_document().read(cx).is_gone())
+    };
+    assert!(is_gone(cx));
+    assert!(is_dirty(&workspace, cx));
+    // Looked at again, it is not said again.
+    let said = notes(cx);
+    look(cx);
+    assert_eq!(notes(cx), said);
+    assert!(!c.exists());
+    cx.update_window(window, |_, window, cx| window.press("cmd-s", cx))
+        .unwrap();
+    settle(window, cx);
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "mine c.md");
+    assert!(!is_gone(cx));
+}
+
+#[gpui_kit::test]
+fn documents_whose_folder_is_gone_for_a_while_stay_open(cx: &mut TestAppContext) {
+    // A drive taken out, a folder renamed or moved elsewhere: the files
+    // in it are not deleted, and their documents stay, marked, until the
+    // folder is back (2026-12-22).
+    let scratch = Scratch::new("folder-away");
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    let [x, y] = ["drive/x.md", "drive/y.md"].map(|name| scratch.file(name, name));
+    open(&y, &workspace, window, cx);
+    // y is in the list of files without a tab.
+    dispatch(CloseDocument, window, cx);
+    open(&x, &workspace, window, cx);
+    let listed = |cx: &mut TestAppContext| -> Vec<(String, bool)> {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .listed_files(cx)
+                .into_iter()
+                .map(|(name, open)| (name.to_string(), open))
+                .collect()
+        })
+    };
+    let before = listed(cx);
+    assert_eq!(
+        before,
+        [("y.md".to_string(), false), ("x.md".to_string(), true)]
+    );
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(window, cx);
+    };
+    let is_gone = |cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).active_document().read(cx).is_gone())
+    };
+    let notes = |cx: &mut TestAppContext| {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(window, |_, window, cx| window.notifications(cx).len())
+            .unwrap()
+    };
+
+    let drive = scratch.dir().join("drive");
+    let away = scratch.dir().join("drive-away");
+    std::fs::rename(&drive, &away).unwrap();
+    look(cx);
+    assert_eq!(listed(cx), before);
+    assert!(is_gone(cx));
+    assert_eq!(notes(cx), 0);
+
+    // Back: as it was.
+    std::fs::rename(&away, &drive).unwrap();
+    look(cx);
+    assert_eq!(listed(cx), before);
+    assert!(!is_gone(cx));
 }

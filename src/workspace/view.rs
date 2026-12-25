@@ -469,7 +469,8 @@ impl Workspace {
     }
 
     /// Writes every changed document that has a file to it. One that was
-    /// never saved has nowhere to go, and is left for the user to name.
+    /// never saved has nowhere to go, and is left for the user to name;
+    /// one whose file was deleted elsewhere is not put back unasked.
     pub(super) fn save_what_has_a_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved: Vec<_> = self
             .documents
@@ -477,7 +478,7 @@ impl Workspace {
             .map(|open| open.document.clone())
             .filter(|document| {
                 let document = document.read(cx);
-                document.is_dirty() && document.path().is_some()
+                document.is_dirty() && document.path().is_some() && !document.is_gone()
             })
             .collect();
         for document in unsaved {
