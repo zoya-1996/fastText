@@ -220,6 +220,7 @@ impl LiveEditor {
                         ))
                         .child(self.selected_wash(
                             self.render_table_block(id, cells, window, cx),
+                            ix,
                             cx,
                         ))
                         .child(self.row_canvas(id, false, cx))
@@ -265,19 +266,19 @@ impl LiveEditor {
                             this.on_block_mouse_down(id, event, window, cx)
                         },
                     ))
-                    .child(self.selected_wash(content, cx))
+                    .child(self.selected_wash(content, ix, cx))
                     .into_any_element()
             }
         }
     }
 
-    /// `content`, washed over with the color of selected text while all of
-    /// the document is selected: over it, not behind it, for what is drawn
+    /// `content`, the block at `ix`, washed over with the color of selected
+    /// text while it is selected: over it, not behind it, for what is drawn
     /// on a ground of its own (code, a table, a picture) shows as selected
     /// too. The color lets what is under it through, and the wash takes no
     /// room: nothing moves.
-    fn selected_wash(&self, content: impl IntoElement, cx: &App) -> AnyElement {
-        if !self.all_selected {
+    fn selected_wash(&self, content: impl IntoElement, ix: usize, cx: &App) -> AnyElement {
+        if !self.is_block_selected(ix) {
             return content.into_any_element();
         }
         div()
@@ -537,7 +538,12 @@ impl Render for LiveEditor {
             }))
             // With all of the document selected, delete takes it all away;
             // any other key lets go of it, and then does what it does.
+            // Blocks selected whole are much the same; see `selection`.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.on_key_with_blocks_selected(&event.keystroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this.all_selected {
                     return;
                 }
@@ -582,10 +588,23 @@ impl Render for LiveEditor {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_pointer_move_for_links))
+            .on_mouse_move(cx.listener(Self::on_pointer_move_for_blocks))
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 this.pressed_at = Some(Instant::now());
-                // A press anywhere lets go of all of the document first.
-                this.let_go_of_all(cx);
+                // A press anywhere lets go of what is selected first, but
+                // for one with the shift key, which takes it further.
+                if !(event.modifiers.shift && this.selected_blocks.is_some()) {
+                    this.let_go_of_all(cx);
+                }
+                // A plain press on the text may become a drag that selects
+                // past the block it began in.
+                this.dragging = event.button == MouseButton::Left
+                    && !event.modifiers.modified()
+                    && event.click_count == 1
+                    && !this.on_table_control(event.position)
+                    && !this.on_picture_control(event.position)
+                    && !this.on_slash_menu(event.position)
+                    && !this.on_link_card(event.position);
                 // The card of a link under the pointer goes, unless it is
                 // what is pressed.
                 if !this.on_link_card(event.position) {
@@ -603,6 +622,7 @@ impl Render for LiveEditor {
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, _| {
+                this.dragging = false;
                 if let Some(click) = this.pending_click.as_mut() {
                     click.released = true;
                 }
@@ -705,6 +725,9 @@ impl LiveEditor {
             if this.all_selected {
                 cx.stop_propagation();
                 this.copy_all(cx);
+            } else if this.selected_blocks.is_some() {
+                cx.stop_propagation();
+                this.copy_selected_blocks(cx);
             }
         }))
         .capture_action(cx.listener(|this, _: &Cut, window, cx| {
@@ -712,6 +735,22 @@ impl LiveEditor {
                 cx.stop_propagation();
                 this.copy_all(cx);
                 this.delete_all(window, cx);
+            } else if this.selected_blocks.is_some() {
+                cx.stop_propagation();
+                this.copy_selected_blocks(cx);
+                this.delete_selected_blocks(window, cx);
+            }
+        }))
+        // The shift key with an arrow at the edge of the open block
+        // selects on into the next block, whole.
+        .capture_action(cx.listener(|this, _: &SelectUp, window, cx| {
+            if this.select_past_edge(false, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &SelectDown, window, cx| {
+            if this.select_past_edge(true, window, cx) {
+                cx.stop_propagation();
             }
         }))
         .capture_action(cx.listener(|this, _: &Undo, window, cx| {

@@ -32,6 +32,11 @@ impl LiveEditor {
         };
         cx.stop_propagation();
         window.prevent_default();
+        // With the shift key, a press on another block takes the selection
+        // there, whole blocks at a time; see `selection`.
+        if event.modifiers.shift && !asks_for_menu && self.extend_selection_to(ix, window, cx) {
+            return;
+        }
         // A picture is picked up by a press, and opened as source by two;
         // see `picture`.
         let opens = event.click_count >= 2 || asks_for_menu;

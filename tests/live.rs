@@ -82,7 +82,11 @@ fn select_open_text(
 ) {
     let live = live(workspace, cx);
     cx.update_window(window, |_, _, cx| {
-        let editor = live.read(cx).region_editor().expect("a block is open").clone();
+        let editor = live
+            .read(cx)
+            .region_editor()
+            .expect("a block is open")
+            .clone();
         editor.update(cx, |editor, cx| {
             let end = editor.value().len();
             editor.set_selected_range(0..end, cx);
@@ -5079,7 +5083,10 @@ fn a_press_or_another_key_lets_go_of_all_of_the_document(cx: &mut TestAppContext
     press("cmd-a", window, cx);
     click_row(1, 20., &workspace, window, cx);
     assert!(!all_selected(&workspace, cx));
-    assert_eq!(open_source(&workspace, cx).as_deref(), Some("first paragraph"));
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("first paragraph")
+    );
     assert_eq!(text(&workspace, cx), NOTE);
 }
 
@@ -5098,4 +5105,212 @@ fn a_key_selects_the_text_of_the_block_that_is_open(cx: &mut TestAppContext) {
     // What is typed then takes its place.
     type_text("replaced", window, cx);
     assert_eq!(text(&workspace, cx), "# Title\n\nreplaced\n\nsecond\n");
+}
+
+// Selecting past the block the selection began in: whole blocks.
+
+fn selected_blocks(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<String> {
+    let live = live(workspace, cx);
+    let range = cx.update(|cx| live.read(cx).selected_blocks_range())?;
+    Some(text(workspace, cx)[range].to_string())
+}
+
+/// Presses and releases the mouse halfway down a row with the shift key.
+fn shift_click_row(
+    row: usize,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    let live = live(workspace, cx);
+    let bounds = cx
+        .update(|cx| live.read(cx).row_bounds(row))
+        .expect("the row is laid out");
+    let position = point(bounds.left() + px(20.), bounds.center().y);
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(window, cx);
+}
+
+const THREE: &str = "first\n\nsecond\n\nthird\n\nfourth\n";
+
+#[gpui_kit::test]
+fn a_click_with_shift_on_another_block_selects_the_blocks_between(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-click", THREE, cx);
+    edit("second", Caret::Offset(2), &workspace, window, cx);
+    // The rows: first, the open block, third, fourth.
+    shift_click_row(2, &workspace, window, cx);
+    assert_eq!(open_source(&workspace, cx), None);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    // Further, with no block open now; and back above where it began.
+    shift_click_row(3, &workspace, window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    shift_click_row(0, &workspace, window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("first\n\nsecond")
+    );
+
+    // Copied as their source.
+    press("cmd-c", window, cx);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("first\n\nsecond"));
+    assert_eq!(text(&workspace, cx), THREE);
+
+    // Delete takes them away with the gap that set them apart, as one
+    // change, and the caret is where they were.
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), "third\n\nfourth\n");
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("third"));
+    assert_eq!(caret_offset(&workspace, cx), Some(0));
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_click_with_shift_and_nothing_open_opens_the_block(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-click-closed", THREE, cx);
+    shift_click_row(1, &workspace, window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+}
+
+#[gpui_kit::test]
+fn a_drag_out_of_a_block_selects_whole_blocks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-drag", THREE, cx);
+    let live = live(&workspace, cx);
+    let row = |row: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(row))
+            .expect("the row is laid out")
+    };
+    let from = row(1, cx);
+    let to = row(3, cx);
+    drag(
+        point(from.left() + px(30.), from.center().y),
+        point(to.left() + px(10.), to.center().y),
+        window,
+        cx,
+    );
+    settle(window, cx);
+    assert_eq!(open_source(&workspace, cx), None);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    // Cut takes them, the gap above them with them.
+    press("cmd-x", window, cx);
+    assert_eq!(text(&workspace, cx), "first\n");
+    let cut = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(cut.as_deref(), Some("second\n\nthird\n\nfourth"));
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_drag_inside_a_block_still_selects_its_text(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-drag-inside", THREE, cx);
+    edit("second", Caret::Start, &workspace, window, cx);
+    let live = live(&workspace, cx);
+    let bounds = cx
+        .update(|cx| live.read(cx).row_bounds(1))
+        .expect("the row is laid out");
+    // Along the line, and a little past its bottom: still the block's text.
+    drag(
+        point(bounds.left() + px(60.), bounds.center().y),
+        point(bounds.left() + px(200.), bounds.bottom() + px(3.)),
+        window,
+        cx,
+    );
+    settle(window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn shift_with_an_arrow_at_the_edge_of_a_block_selects_on_block_by_block(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-arrows", THREE, cx);
+    // Not at the end yet: the text of the block is selected first.
+    edit("second", Caret::Offset(2), &workspace, window, cx);
+    press("shift-right", window, cx);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+    edit("second", Caret::End, &workspace, window, cx);
+    press("shift-down", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    press("shift-down", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    // Back, and past where it began.
+    press("shift-up", window, cx);
+    press("shift-up", window, cx);
+    press("shift-up", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("first\n\nsecond")
+    );
+    // An arrow alone lets go, and opens the block at that end.
+    press("up", window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("first"));
+    assert_eq!(text(&workspace, cx), THREE);
+
+    // From the start of a block, upwards.
+    edit("third", Caret::Start, &workspace, window, cx);
+    press("shift-up", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    // Escape lets go and changes nothing.
+    press("escape", window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_plain_click_lets_go_of_the_blocks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-let-go", THREE, cx);
+    edit("second", Caret::End, &workspace, window, cx);
+    press("shift-down", window, cx);
+    assert!(selected_blocks(&workspace, cx).is_some());
+    click_row(3, 20., &workspace, window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("fourth"));
+    assert_eq!(text(&workspace, cx), THREE);
 }

@@ -16,6 +16,7 @@ mod parse;
 mod picture;
 mod pointer;
 mod render;
+mod selection;
 mod slash;
 mod style;
 mod table;
@@ -32,6 +33,7 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::{SelectDown, SelectUp};
 use gpui_kit::base::text::editor_host::{
     BlockNode, FlowPosition, LinkMark, RenderContext, parse_markdown,
 };
@@ -325,6 +327,13 @@ pub struct LiveEditor {
     /// Whether all of the document is selected (`select_all`): no block is
     /// open, and every one is drawn as selected.
     all_selected: bool,
+    /// Whole blocks selected, as a selection that went past the block it
+    /// began in is: no block is open, and these are drawn as selected. See
+    /// [`selection`].
+    selected_blocks: Option<selection::BlockSpan>,
+    /// A press of the left button is held that may become a drag across
+    /// blocks.
+    dragging: bool,
     /// The link the pointer rests on in the text that is drawn, and what
     /// waits to show or put away its card; see `on_pointer_move_for_links`.
     hovered_link: Option<link::HoveredLink>,
@@ -379,6 +388,8 @@ impl LiveEditor {
             link_card_bounds: Rc::default(),
             pressed_link: None,
             all_selected: false,
+            selected_blocks: None,
+            dragging: false,
             hovered_link: None,
             hover_task: None,
             table_menu: None,
@@ -570,6 +581,7 @@ impl LiveEditor {
         if self.region.is_some() {
             self.close(window, cx);
         }
+        self.selected_blocks = None;
         self.all_selected = true;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -593,7 +605,8 @@ impl LiveEditor {
 
     /// Lets go of all of the document, leaving nothing selected.
     pub(super) fn let_go_of_all(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.all_selected) {
+        let blocks = self.selected_blocks.take().is_some();
+        if std::mem::take(&mut self.all_selected) || blocks {
             cx.notify();
         }
     }
@@ -743,6 +756,7 @@ impl LiveEditor {
     /// text was changed by something other than this view.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.all_selected = false;
+        self.selected_blocks = None;
         self.region = None;
         self.pending_click = None;
         self.reload(cx);
@@ -1044,19 +1058,36 @@ impl LiveEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let mut offsets = [offset];
+        self.settle_region_keeping(&mut offsets, window, cx);
+        offsets[0]
+    }
+
+    /// As [`Self::settle_region`], for several offsets of the document at
+    /// once: each is moved along with the text around it.
+    fn settle_region_keeping(
+        &mut self,
+        offsets: &mut [usize],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shift_all = |offsets: &mut [usize], edit: &TextEdit| {
+            for offset in offsets.iter_mut() {
+                *offset = shifted(*offset, edit);
+            }
+        };
         // What an input method was still composing has reached the editor
         // but not the document; it is kept as it stands.
         self.forward_region(window, cx);
         let Some(mut region) = self.region.take() else {
-            return offset;
+            return;
         };
-        let mut offset = offset;
         // Cells were rewritten where they stood; now that the table is
         // left, its columns are lined up again.
         if let Some(open) = region.table.as_ref().filter(|open| open.dirty)
             && let Some(edit) = self.tidy_table(&open.table, region.range.clone(), window, cx)
         {
-            offset = shifted(offset, &edit);
+            shift_all(offsets, &edit);
             region.range.end = region.range.start + edit.replacement.len();
         }
         let discard = std::mem::take(&mut self.discard_empty);
@@ -1069,7 +1100,7 @@ impl LiveEditor {
                 range: marker.clone(),
                 replacement: String::new(),
             };
-            offset = shifted(offset, &edit);
+            shift_all(offsets, &edit);
             region.range.end -= marker.len();
             self.document.update(cx, |document, cx| {
                 document.glue_history();
@@ -1110,19 +1141,16 @@ impl LiveEditor {
             None if discard => markdown::settle(&text, region.range),
             None => markdown::settle_keeping_room(&text, region.range),
         };
+        if let Some(edit) = &edit {
+            shift_all(offsets, edit);
+        }
         self.document.update(cx, |document, cx| {
-            let offset = match edit {
-                Some(edit) => {
-                    let offset = shifted(offset, &edit);
-                    // Tidying belongs to the typing it follows.
-                    document.glue_history();
-                    document.apply_edit(edit, window, cx);
-                    offset
-                }
-                None => offset,
-            };
+            if let Some(edit) = edit {
+                // Tidying belongs to the typing it follows.
+                document.glue_history();
+                document.apply_edit(edit, window, cx);
+            }
             document.seal_history(cx);
-            offset
         })
     }
 
@@ -1172,6 +1200,8 @@ impl LiveEditor {
     ) {
         self.region = None;
         self.pending_click = None;
+        // Which blocks were selected is told by where they were.
+        self.selected_blocks = None;
         // A menu belongs to the cell it was opened from.
         self.table_menu = None;
         let item_begun = std::mem::take(&mut self.item_begun);
