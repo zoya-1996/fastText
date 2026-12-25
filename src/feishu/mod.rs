@@ -16,7 +16,9 @@
 
 mod blocks;
 mod import;
+mod link;
 mod login;
+mod names;
 mod pictures;
 mod pull;
 mod update;
@@ -24,18 +26,25 @@ mod wire;
 
 use serde::{Deserialize, Serialize};
 
+pub use blocks::{
+    Converted, FILE_SCHEME, HIGHLIGHT_COLORS, PICTURE_SCHEME, chat_cards, chats_written,
+    destination as link_destination, file_tokens, files_to_fetch, people_mentioned, picture_tokens,
+    pictures_to_fetch, title_of_document, to_markdown, to_markdown_fetching_files, with_files,
+    with_pictures,
+};
 pub use import::{Document, Pushed, push};
+pub use link::{Link, read_link};
 pub use login::{
     App, Callback, Listening, Session, authorize_url, listen, log_in, new_state, redirect_uri,
     renew, use_callback_port,
 };
-pub use blocks::{
-    Converted, HIGHLIGHT_COLORS, PICTURE_SCHEME, destination as link_destination, picture_tokens,
-    pictures_to_fetch, to_markdown, with_pictures,
-};
+pub use names::{names_in_plain_text, plain_text};
 pub use pictures::{Attached, LARGEST_PICTURE, LocalPicture, attach_pictures};
-pub use pull::{Counterpart, FetchedPicture, fetch_pictures, list_blocks};
-pub use update::{Edit, Prepared, Updated, is_unchanged, plan_update, update};
+pub use pull::{
+    Counterpart, FetchedPicture, Person, document_of_wiki, fetch_files, fetch_pictures,
+    list_blocks, logged_in,
+};
+pub use update::{Edit, Prepared, Updated, highlights_left_out, is_unchanged, plan_update, update};
 pub use wire::{Pause, Refusal};
 
 /// Where Feishu's calls are made.
@@ -71,9 +80,25 @@ pub const SCOPES: [&str; 6] = [
 /// may not have it.
 pub const CONVERT_SCOPE: &str = "docx:document.block:convert";
 
+/// What reading which document a page of a knowledge base is takes
+/// (“查看知识库”). It is asked for only where the user said to
+/// ([`Config::wiki`]): asked of an app that was not granted it, Feishu
+/// lets no one in at all.
+pub const WIKI_SCOPE: &str = "wiki:wiki:readonly";
+
+/// What the user is asked to allow: [`SCOPES`], and with `wiki`, reading
+/// knowledge bases.
+pub fn scopes(wiki: bool) -> Vec<&'static str> {
+    let mut scopes = SCOPES.to_vec();
+    if wiki {
+        scopes.push(WIKI_SCOPE);
+    }
+    scopes
+}
+
 /// The same as Feishu's console takes them, to allow all at once.
-pub fn scopes_to_import() -> String {
-    serde_json::json!({ "scopes": { "tenant": [], "user": SCOPES }}).to_string()
+pub fn scopes_to_import(wiki: bool) -> String {
+    serde_json::json!({ "scopes": { "tenant": [], "user": scopes(wiki) }}).to_string()
 }
 
 /// What the settings remember of the user's Feishu. The app's secret and
@@ -87,6 +112,10 @@ pub struct Config {
     /// in the browser, or its token alone. Empty for the top of their
     /// space.
     pub folder: String,
+    /// Whether leave to read knowledge bases is asked for when the user
+    /// logs in, so that a document can be opened from the link of a page
+    /// of one: see [`WIKI_SCOPE`].
+    pub wiki: bool,
 }
 
 impl Config {
@@ -177,10 +206,14 @@ mod tests {
 
     #[test]
     fn the_scopes_are_written_as_feishus_console_takes_them() {
-        let scopes: serde_json::Value = serde_json::from_str(&scopes_to_import()).unwrap();
+        let scopes: serde_json::Value = serde_json::from_str(&scopes_to_import(false)).unwrap();
         assert_eq!(scopes["scopes"]["user"].as_array().unwrap().len(), 6);
         assert_eq!(scopes["scopes"]["user"][0], "docs:document:import");
         assert!(scopes["scopes"]["tenant"].as_array().unwrap().is_empty());
+        // With knowledge bases, one more, after the others.
+        let scopes: serde_json::Value = serde_json::from_str(&scopes_to_import(true)).unwrap();
+        assert_eq!(scopes["scopes"]["user"].as_array().unwrap().len(), 7);
+        assert_eq!(scopes["scopes"]["user"][6], WIKI_SCOPE);
     }
 
     #[test]

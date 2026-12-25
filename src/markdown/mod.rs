@@ -32,7 +32,7 @@ pub use format::{
 };
 pub use history::{Change, History};
 pub use link::{LinkAt, LinkTarget, link_at, links_in};
-pub use merge::{Merged, Prefer, edit_between, merge};
+pub use merge::{Conflict, Merged, Prefer, edit_between, merge, merge_within_lines};
 pub use outline::{
     HeadingMark, OutlineHeading, extract_outline, has_subheadings, heading_marks, unfolded,
 };

@@ -158,6 +158,29 @@ impl Plan {
         }
     }
 
+    /// Keeps a file that came with a document from Feishu (a video, say),
+    /// and answers what the document calls it. It goes where pictures go,
+    /// but is never handed to the command that uploads them: where the
+    /// settings keep pictures where they are, or upload them, it goes to
+    /// the folder beside the document, or where it has none, the usual one.
+    pub(super) fn keep_file(&self, bytes: &[u8], name: &str) -> Result<String, String> {
+        let folder = self
+            .folder()
+            .or_else(|| {
+                pictures::folder_for(
+                    ImagePlacement::BesideDocument,
+                    self.document.as_deref(),
+                    &self.folder_name,
+                    None,
+                )
+            })
+            .or_else(pictures::default_folder)
+            .ok_or_else(|| "没有地方存放这个文件".to_string())?;
+        let file = pictures::keep_bytes(bytes, name, &folder)
+            .map_err(|error| format!("文件没有存下来：{error}"))?;
+        Ok(pictures::link_to(&file, self.document.as_deref()))
+    }
+
     fn folder(&self) -> Option<PathBuf> {
         pictures::folder_for(
             self.placement,
@@ -493,9 +516,15 @@ impl Workspace {
     /// What is done with a picture put into `document`, as the settings
     /// say now.
     pub(super) fn picture_plan(&self, document: &Entity<Document>, cx: &App) -> Plan {
+        self.picture_plan_at(document.read(cx).path().map(Path::to_path_buf), cx)
+    }
+
+    /// What the settings say is done with a picture put into the document
+    /// of the file `document`, which may not be open, or not be yet.
+    pub(super) fn picture_plan_at(&self, document: Option<PathBuf>, cx: &App) -> Plan {
         Plan {
             placement: self.pictures.placement,
-            document: document.read(cx).path().map(Path::to_path_buf),
+            document,
             folder_name: self.pictures.folder_name.read(cx).value().to_string(),
             folder: self.pictures.folder.clone(),
             upload_command: self.pictures.upload_command.read(cx).value().to_string(),

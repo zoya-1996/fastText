@@ -245,6 +245,11 @@ impl Workspace {
                                                         Box::new(PullFromFeishu),
                                                         !pulls,
                                                     )
+                                                    .menu_with_icon(
+                                                        "从链接打开…",
+                                                        IconName::Link,
+                                                        Box::new(OpenFromFeishuLink),
+                                                    )
                                                     .separator()
                                                     .menu_with_icon(
                                                         "飞书设置",

@@ -20,7 +20,7 @@ use std::{
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
+    notification::{Notification, NotificationType},
 };
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
@@ -29,7 +29,7 @@ use serde_json::Value;
 use super::{
     FeishuPush, Workspace,
     feishu::{explain, fresh_session, pause, title_of},
-    feishu_pull::{counterparts_folder, read_counterpart},
+    feishu_pull::{Held, counterparts_folder, read_held},
 };
 use crate::{
     feishu,
@@ -65,6 +65,9 @@ enum Pushed {
         updated: feishu::Updated,
         /// What is kept of it from now on, where Feishu said what it is.
         counterpart: Option<feishu::Counterpart>,
+        /// What was kept of it before each time something was brought back
+        /// from Feishu, which stays with what is kept now.
+        earlier: Vec<super::feishu_pull::Earlier>,
     },
     /// It was changed in Feishu since the last time, and nothing was done.
     ChangedThere,
@@ -96,8 +99,9 @@ fn name_for_feishu(
             .get(..scheme.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
     });
-    let rewritten = (!picture.plain && on_the_network && !picture.address.contains(char::is_whitespace))
-        .then(|| picture.address.clone());
+    let rewritten =
+        (!picture.plain && on_the_network && !picture.address.contains(char::is_whitespace))
+            .then(|| picture.address.clone());
     (rewritten, None)
 }
 
@@ -124,6 +128,7 @@ fn prepare(edits: &[feishu::Edit], base_dir: Option<&Path>) -> Vec<feishu::Prepa
                 name
             });
             feishu::Prepared {
+                within: edit.within.clone(),
                 remove: edit.remove.clone(),
                 markdown,
                 files,
@@ -148,10 +153,21 @@ fn pictures_of(
     if tokens.len() != addresses.len() {
         return before.clone();
     }
+    // A file brought back (a video) is never pushed, and is known by what
+    // it was known by while Feishu has it: unknown, it would be left out of
+    // what Feishu had, and its going there never seen. So is a group's card
+    // brought back.
+    let files = feishu::file_tokens(blocks);
+    let chats = feishu::chat_cards(blocks);
+    let kept_files = before
+        .iter()
+        .filter(|(token, _)| files.contains(*token) || chats.contains(*token))
+        .map(|(token, address)| (token.clone(), address.clone()));
     tokens
         .into_iter()
         .zip(addresses)
         .filter(|(token, _)| !token.is_empty())
+        .chain(kept_files)
         .collect()
 }
 
@@ -195,6 +211,41 @@ async fn make_new(
     Ok((pushed, sent, blocks))
 }
 
+/// Gives the document just made of `text` its highlights. Feishu's import
+/// leaves them out; the blocks that say something highlighted are made
+/// again as a push of a change makes them. Answers the blocks of the
+/// document after, and what there is to say where it could not be done:
+/// the document is whole either way, as nothing goes before what takes
+/// its place is in. Run off the main thread.
+async fn highlight(
+    client: &Arc<dyn HttpClient>,
+    token: &str,
+    document: &str,
+    blocks: Vec<Value>,
+    text: &str,
+    base_dir: Option<&Path>,
+    pause: &feishu::Pause,
+) -> (Vec<Value>, Option<String>) {
+    let edits = feishu::highlights_left_out(&blocks, text);
+    if edits.is_empty() {
+        return (blocks, None);
+    }
+    let prepared = prepare(&edits, base_dir);
+    let nobody = BTreeMap::new();
+    let (outcome, changed) =
+        feishu::update(client, token, document, &blocks, &prepared, &nobody, pause).await;
+    let trouble = outcome
+        .err()
+        .map(|error| format!("高亮没有都带到飞书上：{}", explain(&error)));
+    if !changed {
+        return (blocks, trouble);
+    }
+    let blocks = feishu::list_blocks(client, token, document, pause)
+        .await
+        .unwrap_or(blocks);
+    (blocks, trouble)
+}
+
 /// Changes the document of `counterpart` to say `text`, in the places
 /// changed here since it was last the same as this one. With `over`, it is
 /// done though the document was changed in Feishu since: its own text, as
@@ -222,7 +273,7 @@ async fn change_in_place(
     let stood_for = if feishu::is_unchanged(&now, &counterpart.blocks, &known) {
         markdown::split_frontmatter(&counterpart.text).1.to_string()
     } else if over {
-        feishu::to_markdown(&now, &known).text
+        feishu::to_markdown(&now, &known, &counterpart.people).text
     } else {
         return (Ok(Pushed::ChangedThere), None);
     };
@@ -240,6 +291,7 @@ async fn change_in_place(
                 url: counterpart.url,
                 updated: feishu::Updated::default(),
                 counterpart: Some(same),
+                earlier: Vec::new(),
             }),
             None,
         );
@@ -256,8 +308,16 @@ async fn change_in_place(
         );
     }
     let prepared = prepare(&edits, base_dir);
-    let (outcome, changed) =
-        feishu::update(client, token, &counterpart.document, &now, &prepared, pause).await;
+    let (outcome, changed) = feishu::update(
+        client,
+        token,
+        &counterpart.document,
+        &now,
+        &prepared,
+        &counterpart.people,
+        pause,
+    )
+    .await;
     let listed = if changed {
         feishu::list_blocks(client, token, &counterpart.document, pause)
             .await
@@ -278,6 +338,7 @@ async fn change_in_place(
                     url: counterpart.url,
                     updated,
                     counterpart: kept,
+                    earlier: Vec::new(),
                 }),
                 None,
             )
@@ -325,7 +386,9 @@ impl Workspace {
         let has_counterpart = self.can_pull_from_feishu(cx);
         let document = pushed_document.read(cx);
         // The frontmatter stays here; Feishu only made a heading of it.
-        let text = markdown::split_frontmatter(&document.text(cx)).1.to_string();
+        let text = markdown::split_frontmatter(&document.text(cx))
+            .1
+            .to_string();
         if text.trim().is_empty() {
             window.push_notification(Notification::info("文档是空的，没有可以推送的内容。"), cx);
             return;
@@ -364,18 +427,14 @@ impl Workspace {
 
         let client = cx.http_client();
         let pause = pause(cx);
+        // That it is going on is shown by the button turning; a notice of
+        // it, taken over by the one of how it went, came in twice.
         self.feishu.push = FeishuPush::Pushing(title.clone());
-        window.push_notification(
-            Notification::info(format!("正在把“{title}”推送到飞书…"))
-                .id::<PushNote>()
-                .autohide(false),
-            cx,
-        );
         self.feishu.pushing = Some(cx.spawn_in(window, async move |this, cx| {
             let session =
                 fresh_session(&this, session, app, client.clone(), pause.clone(), cx).await;
             let pushed_text = text.clone();
-            let (outcome, kept) = match session {
+            let (outcome, kept, earlier) = match session {
                 Ok(session) => {
                     // A login from before that leave was asked for has not
                     // got it; one that says nothing of what it has may.
@@ -383,14 +442,23 @@ impl Workspace {
                     cx.background_spawn(async move {
                         let text = pushed_text;
                         let token = session.access_token.as_str();
-                        let counterpart = match (known, kept_in) {
+                        let held = match (known, kept_in) {
                             (Some(known), _) => Some((*known).clone()),
-                            (None, Some((folder, file))) => read_counterpart(&folder, &file).ok(),
+                            (None, Some((folder, file))) => read_held(&folder, &file).ok(),
                             _ => None,
                         };
+                        // What was brought back from Feishu and undone
+                        // here is not there to push: by the counterpart
+                        // from before it, Feishu has changes not brought
+                        // back, which are asked about.
+                        let held = held.map(|held| held.settled(&text));
                         let mut instead = false;
-                        if let Some(counterpart) = counterpart {
-                            let (outcome, kept) = change_in_place(
+                        if let Some(Held {
+                            counterpart,
+                            earlier,
+                        }) = held
+                        {
+                            let (mut outcome, kept) = change_in_place(
                                 &client,
                                 token,
                                 counterpart,
@@ -404,25 +472,59 @@ impl Workspace {
                             match outcome {
                                 // Deleted in Feishu: a new one is made.
                                 Err(error) if feishu::is_gone(&error) => instead = true,
-                                outcome => return (outcome, kept),
+                                _ => {
+                                    if let Ok(Pushed::Changed { earlier: with, .. }) = &mut outcome
+                                    {
+                                        with.clone_from(&earlier);
+                                    }
+                                    return (outcome, kept, earlier);
+                                }
                             }
                         }
-                        let made = make_new(&client, token, fresh, &pause).await;
-                        let made = made.map(|(pushed, sent, blocks)| Pushed::Made {
-                            pushed,
-                            sent,
-                            blocks,
-                            instead,
-                        });
-                        (made, None)
+                        let made = match make_new(&client, token, fresh, &pause).await {
+                            Ok((mut pushed, sent, blocks)) => {
+                                // The highlights, which the import left
+                                // out; they need the leave a push of a
+                                // change needs.
+                                let blocks = match blocks {
+                                    Some(blocks) if may_convert => {
+                                        let (blocks, trouble) = highlight(
+                                            &client,
+                                            token,
+                                            &pushed.document,
+                                            blocks,
+                                            &text,
+                                            base_dir.as_deref(),
+                                            &pause,
+                                        )
+                                        .await;
+                                        pushed.notes.extend(trouble);
+                                        Some(blocks)
+                                    }
+                                    blocks => blocks,
+                                };
+                                Ok(Pushed::Made {
+                                    pushed,
+                                    sent,
+                                    blocks,
+                                    instead,
+                                })
+                            }
+                            Err(error) => Err(error),
+                        };
+                        (made, None, Vec::new())
                     })
                     .await
                 }
-                Err(error) => (Err(error), None),
+                Err(error) => (Err(error), None, Vec::new()),
             };
             _ = this.update_in(cx, |this, window, cx| {
-                if let Some(kept) = kept {
-                    this.keep_counterpart(&pushed_document, kept, cx);
+                if let Some(counterpart) = kept {
+                    let held = Held {
+                        counterpart,
+                        earlier,
+                    };
+                    this.keep_held(&pushed_document, held, cx);
                 }
                 this.feishu_pushed(&pushed_document, title, text, outcome, window, cx);
             });
@@ -455,9 +557,14 @@ impl Workspace {
                     self.show_feishu_settings(window, cx);
                 }
                 window.push_notification(
-                    Notification::error(format!("“{title}”没有推送成功：{why}"))
-                        .id::<PushNote>()
-                        .autohide(false),
+                    crate::ui::notice(
+                        NotificationType::Error,
+                        format!("“{title}”没有推送成功：{why}"),
+                        Vec::new(),
+                        None,
+                    )
+                    .id::<PushNote>()
+                    .autohide(false),
                     cx,
                 );
                 self.feishu.push = FeishuPush::Failed(why);
@@ -478,33 +585,54 @@ impl Workspace {
                         pictures: pictures_of(&blocks, &text, &BTreeMap::new()),
                         text,
                         blocks,
+                        // Made of the user's Markdown, which mentions no one.
+                        people: BTreeMap::new(),
                     };
                     self.keep_counterpart(document, counterpart, cx);
                 }
                 let attached = sent.attached_count();
                 let mut notes = sent.notes();
                 notes.extend(pushed.notes);
-                let mut message = if attached > 0 {
+                let message = if attached > 0 {
                     format!("“{title}”已推送到飞书，{attached} 张本机的图片也传上去了。")
                 } else {
                     format!("“{title}”已推送到飞书。")
                 };
+                let mut details = Vec::new();
                 if instead {
-                    message.push_str("\n飞书上原来那篇已经删掉了，这次新建了一篇。");
+                    details.push("飞书上原来那篇已经删掉了，这次新建了一篇。".to_string());
                 }
-                for note in &notes {
-                    message.push('\n');
-                    message.push_str(note);
-                }
-                self.feishu_push_done(&title, &pushed.url, message, false, attached, notes, window, cx);
+                details.extend(notes.iter().cloned());
+                self.feishu_push_done(
+                    &title,
+                    &pushed.url,
+                    message,
+                    details,
+                    false,
+                    attached,
+                    notes,
+                    window,
+                    cx,
+                );
             }
             Pushed::Changed {
                 url,
                 updated,
                 counterpart,
+                earlier,
             } => {
+                // What it went by before something was brought back from
+                // Feishu stays with it: undone back to that after this
+                // push, the document still has nothing of what was brought.
                 if let Some(counterpart) = counterpart {
-                    self.keep_counterpart(document, counterpart, cx);
+                    self.keep_held(
+                        document,
+                        Held {
+                            counterpart,
+                            earlier,
+                        },
+                        cx,
+                    );
                 }
                 let attached = updated.pictures.attached;
                 let mut notes = Vec::new();
@@ -515,7 +643,7 @@ impl Workspace {
                         updated.pictures.trouble.as_deref().unwrap_or_default()
                     ));
                 }
-                let mut message = if updated.places == 0 {
+                let message = if updated.places == 0 {
                     format!("飞书上的“{title}”已经和这里一样了。")
                 } else {
                     format!(
@@ -523,11 +651,17 @@ impl Workspace {
                         updated.places
                     )
                 };
-                for note in &notes {
-                    message.push('\n');
-                    message.push_str(note);
-                }
-                self.feishu_push_done(&title, &url, message, true, attached, notes, window, cx);
+                self.feishu_push_done(
+                    &title,
+                    &url,
+                    message,
+                    notes.clone(),
+                    true,
+                    attached,
+                    notes,
+                    window,
+                    cx,
+                );
             }
             Pushed::ChangedThere => {
                 self.feishu.push = FeishuPush::NotYet;
@@ -543,6 +677,7 @@ impl Workspace {
         title: &str,
         url: &str,
         message: String,
+        details: Vec<String>,
         updated: bool,
         pictures: usize,
         notes: Vec<String>,
@@ -550,17 +685,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let link = url.to_string();
+        let stays = !details.is_empty();
+        let button: crate::ui::NoticeButton = std::rc::Rc::new(move || {
+            let link = link.clone();
+            Button::new("open-in-feishu")
+                .primary()
+                .small()
+                .label("在飞书里打开")
+                .on_click(move |_, _, cx| cx.open_url(&link))
+        });
         window.push_notification(
-            Notification::success(message)
+            crate::ui::notice(NotificationType::Success, message, details, Some(button))
                 .id::<PushNote>()
-                .action(move |_, _, _| {
-                    let link = link.clone();
-                    Button::new("open-in-feishu")
-                        .primary()
-                        .small()
-                        .label("在飞书里打开")
-                        .on_click(move |_, _, cx| cx.open_url(&link))
-                }),
+                .autohide(!stays),
             cx,
         );
         self.feishu.push = FeishuPush::Done {
@@ -749,10 +886,12 @@ mod tests {
         std::fs::write(folder.join("assets/a.png"), b"\x89PNG a").unwrap();
         let edits = [
             feishu::Edit {
+                within: None,
                 remove: 1..2,
                 markdown: "![本机](assets/a.png)\n\n![网上](https://example.com/b.png)\n".into(),
             },
             feishu::Edit {
+                within: Some("quote1".into()),
                 remove: 4..4,
                 markdown: "<img src=\"assets/a.png\" width=\"100\">\n".into(),
             },
@@ -762,7 +901,10 @@ mod tests {
             prepared[0].markdown,
             "![本机](fasttext-picture-1.png)\n\n![网上](https://example.com/b.png)\n"
         );
-        assert_eq!(prepared[0].files, [("fasttext-picture-1.png".to_string(), b"\x89PNG a".to_vec())]);
+        assert_eq!(
+            prepared[0].files,
+            [("fasttext-picture-1.png".to_string(), b"\x89PNG a".to_vec())]
+        );
         // Numbered on from the edit before, so no two have the same name.
         assert!(prepared[1].markdown.contains("](fasttext-picture-3.png)"));
         assert_eq!(prepared[1].files.len(), 1);

@@ -273,6 +273,9 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &SelectParagraph, window, cx| {
                 this.select_paragraph(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenFromFeishuLink, window, cx| {
+                this.ask_for_feishu_link(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &PullFromFeishu, window, cx| {
                     this.pull_from_feishu(window, cx)
@@ -372,6 +375,9 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &HighlightRed, window, cx| {
                 this.highlight(Some(HIGHLIGHTS[5].1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HighlightGray, window, cx| {
+                this.highlight(Some(HIGHLIGHTS[6].1), window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ClearHighlight, window, cx| {

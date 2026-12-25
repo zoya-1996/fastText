@@ -7,6 +7,7 @@ mod commands;
 mod disk;
 mod documents;
 mod feishu;
+mod feishu_open;
 mod feishu_pull;
 mod feishu_push;
 mod find;
@@ -94,13 +95,14 @@ pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 11.0..=28.0;
 /// The colors text can be highlighted in, each with what it is called and
 /// how it is written into the document. They are let through to the text's
 /// own color, which is then readable over them in either theme.
-pub(crate) const HIGHLIGHTS: [(&str, &str, u32, &str); 6] = [
+pub(crate) const HIGHLIGHTS: [(&str, &str, u32, &str); 7] = [
     ("黄", "#facc1566", 0xfacc15, "selection-highlight-yellow"),
     ("绿", "#4ade8066", 0x4ade80, "selection-highlight-green"),
     ("蓝", "#60a5fa66", 0x60a5fa, "selection-highlight-blue"),
     ("紫", "#c084fc66", 0xc084fc, "selection-highlight-purple"),
     ("橙", "#fb923c66", 0xfb923c, "selection-highlight-orange"),
     ("红", "#f8717166", 0xf87171, "selection-highlight-red"),
+    ("灰", "#9ca3af66", 0x9ca3af, "selection-highlight-gray"),
 ];
 
 /// How long nothing has to be changed before changed documents are saved by

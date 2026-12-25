@@ -2427,6 +2427,7 @@ fn what_can_be_done_to_a_selection_is_offered_over_it(cx: &mut TestAppContext) {
         (Box::new(HighlightPurple), "#c084fc66"),
         (Box::new(HighlightOrange), "#fb923c66"),
         (Box::new(HighlightRed), "#f8717166"),
+        (Box::new(HighlightGray), "#9ca3af66"),
     ] {
         cx.update_window(window, |_, window, cx| window.dispatch_action(command, cx))
             .unwrap();

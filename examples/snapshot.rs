@@ -29,7 +29,10 @@
 //! from the settings as the button there does (with `--ask`, which sets a
 //! service up); `--active` makes the window
 //! the active one, as a window in front is, which is when moving pictures
-//! move.
+//! move; `--startup-frames DIR` plays the startup animation and writes
+//! each frame of it into the folder as `0000.bmp` and on, `--fps` of them a
+//! second, until a moment after it has cleared (the frames of a video
+//! made of it).
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -113,6 +116,11 @@ struct Options {
     ask_fails: bool,
     /// Try the model from the settings, as the button there does.
     check_ai: bool,
+    /// Shows the question of whose way stays where both sides changed,
+    /// with all of each place shown when `"all"`.
+    whose_stays: Option<String>,
+    /// Shows the field a link of Feishu's is opened from.
+    feishu_link: bool,
     /// The service chosen in the settings of the assistant, by its ID.
     ai_service: Option<String>,
     /// Select the first picture of the document in the live view, and with
@@ -138,6 +146,10 @@ struct Options {
     /// plays, in seconds.
     startup_image: Option<PathBuf>,
     startup_seconds: Option<f32>,
+    /// Play the startup animation and write every frame of it into this
+    /// folder, so many a second.
+    startup_frames: Option<PathBuf>,
+    fps: u32,
     mode: ViewMode,
     dark: bool,
     size: (f32, f32),
@@ -181,6 +193,8 @@ fn parse_options() -> Options {
         ask: None,
         ask_fails: false,
         check_ai: false,
+        whose_stays: None,
+        feishu_link: false,
         ai_service: None,
         pick_picture: None,
         hover_link: None,
@@ -192,6 +206,8 @@ fn parse_options() -> Options {
         startup: None,
         startup_image: None,
         startup_seconds: None,
+        startup_frames: None,
+        fps: 30,
         mode: ViewMode::Live,
         dark: false,
         size: (1280., 860.),
@@ -286,6 +302,8 @@ fn parse_options() -> Options {
             "--ask" => options.ask = Some(value()),
             "--ask-fails" => options.ask_fails = true,
             "--check-ai" => options.check_ai = true,
+            "--whose-stays" => options.whose_stays = Some(value()),
+            "--feishu-link" => options.feishu_link = true,
             "--ai-service" => options.ai_service = Some(value()),
             "--pick-picture" => options.pick_picture = Some(None),
             "--hover-link" => options.hover_link = Some(String::new()),
@@ -305,6 +323,8 @@ fn parse_options() -> Options {
             "--startup" => options.startup = value().parse().ok(),
             "--startup-image" => options.startup_image = Some(value().into()),
             "--startup-seconds" => options.startup_seconds = value().parse().ok(),
+            "--startup-frames" => options.startup_frames = Some(value().into()),
+            "--fps" => options.fps = value().parse().expect("--fps takes a number"),
             "--zoom" => options.zoom = value().parse().unwrap(),
             "--toggle-theme" => options.toggle_theme = true,
             _ => positional.push(arg),
@@ -383,6 +403,7 @@ fn main() {
                 String::new()
             },
             folder: String::new(),
+            wiki: false,
         },
         ..Settings::default()
     }
@@ -798,6 +819,45 @@ fn main() {
         settle(&mut cx);
     }
 
+    if let Some(shown) = options.whose_stays.clone() {
+        let conflict = |ours: &str, theirs: &str| fasttext::markdown::Conflict {
+            base: String::new(),
+            ours: ours.into(),
+            theirs: theirs.into(),
+        };
+        let conflicted = [
+            conflict(
+                "- **代理商**：入海，巨量引擎代理服务商，主要帮助**海外品牌进入抖音电商**。业务以巨量千川全域推广的代投放和账户管理为主，同时管理巨量广告的代理商账户。服务的品牌多为在香港注册的海外品牌。\n",
+                "- **代理商**：TAIDO LIMITED，巨量引擎代理服务商，主要帮助**海外品牌进入抖音电商**。业务以巨量千川全域推广的代投放和账户管理为主。\n",
+            ),
+            conflict("### 痛点后果\n", ""),
+        ];
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_whose_stays("案例-量管家", &conflicted, window, cx);
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+        if shown == "all" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("pull-conflicts-all", cx)
+            })
+            .expect("the window updates");
+            settle(&mut cx);
+        }
+    }
+
+    if options.feishu_link {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ask_for_feishu_link(window, cx)
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
     if let Some(button) = options.settings_page {
         cx.update_window(window, |_, window, cx| window.click(button, cx))
             .expect("the window updates");
@@ -840,6 +900,12 @@ fn main() {
             .expect("the window renders");
     }
 
+    if let Some(folder) = &options.startup_frames {
+        write_startup_frames(&mut cx, window, &workspace, folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
+    }
+
     if options.active {
         // A moving picture goes on by the real clock, not the one the rest
         // of this runs on: give it the time of a few of its frames.
@@ -867,4 +933,40 @@ fn main() {
         image.width(),
         image.height()
     );
+}
+
+/// Plays the startup animation and writes each frame of it into `folder`,
+/// `options.fps` a second, from its first frame until 0.8 seconds after it
+/// has cleared, so that a video made of them ends on the window.
+fn write_startup_frames(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames can be made");
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.play_startup_animation(window, cx)
+        })
+    })
+    .expect("the window updates");
+    let seconds = options
+        .startup_seconds
+        .unwrap_or(Settings::default().startup_animation_seconds);
+    let count = ((seconds + 0.8) * options.fps as f32).ceil() as usize;
+    let step = Duration::from_secs_f64(1. / f64::from(options.fps));
+    for index in 0..count {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+        // Bitmaps, as writing a PNG takes long in a debug build.
+        cx.capture_screenshot(window)
+            .expect("offscreen rendering is available")
+            .save(folder.join(format!("{index:04}.bmp")))
+            .expect("the frame is written");
+        cx.advance_clock(step);
+        cx.run_until_parked();
+    }
+    println!("{count} frames in {}", folder.display());
 }

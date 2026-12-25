@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,8 +43,42 @@ pub struct Counterpart {
     /// The blocks Feishu had made of that text, as it listed them.
     pub blocks: Vec<Value>,
     /// The pictures of the text known by their tokens in Feishu, each with
-    /// the address the text has for it.
+    /// the address the text has for it; so are the files, and the groups
+    /// whose cards were brought back, by their numbers, each with its link.
     pub pictures: BTreeMap<String, String>,
+    /// The names of the people mentioned in it that are known, by the
+    /// numbers Feishu has for them: so far, the user's own.
+    pub people: BTreeMap<String, String>,
+}
+
+/// Someone in Feishu: the number Feishu has for them in this app, and
+/// their name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+}
+
+/// The request that asks who is logged in.
+fn logged_in_request(token: &str) -> Result<Request<AsyncBody>> {
+    authorized(
+        "GET",
+        format!("{OPEN}/open-apis/authen/v1/user_info"),
+        token,
+    )
+    .body(AsyncBody::empty())
+    .context("没能写出查询登录用户的请求")
+}
+
+/// Who is logged in: Feishu says, with no permission asked for it. A
+/// document names the people mentioned in it only by number, so the user,
+/// mentioned in one, is written by their name.
+pub async fn logged_in(client: &Arc<dyn HttpClient>, token: &str, pause: &Pause) -> Result<Person> {
+    let data = wire::data(&wire::ask(client, logged_in_request(token)?, pause).await?)?;
+    Ok(Person {
+        id: wire::text_of(&data, "open_id")?.to_string(),
+        name: wire::text_of(&data, "name")?.to_string(),
+    })
 }
 
 /// The request that lists the blocks of `document`, from `page` on where
@@ -107,6 +141,52 @@ pub async fn list_blocks(
     Ok(blocks)
 }
 
+/// The request that asks what the page `page` of a knowledge base is.
+fn wiki_request(token: &str, page: &str) -> Result<Request<AsyncBody>> {
+    authorized(
+        "GET",
+        format!(
+            "{OPEN}/open-apis/wiki/v2/spaces/get_node?token={}",
+            wire::percent(page)
+        ),
+        token,
+    )
+    .body(AsyncBody::empty())
+    .context("没能写出查询知识库的请求")
+}
+
+/// The document in the answer to [`wiki_request`]: what Feishu calls it,
+/// where the page is one of the kind that is read as Markdown.
+fn document_in_wiki(body: &str) -> Result<String> {
+    let data = wire::data(body)?;
+    let node = data.get("node").context("飞书没有说这一页是什么")?;
+    let kind = wire::text_of(node, "obj_type")?;
+    if kind != "docx" {
+        let kind = match kind {
+            "doc" => "旧版文档",
+            "sheet" => "电子表格",
+            "bitable" => "多维表格",
+            "mindnote" => "思维笔记",
+            "slides" => "幻灯片",
+            "file" => "文件",
+            other => other,
+        };
+        bail!("知识库里的这一页是{kind}，不是文档，没法存成 Markdown");
+    }
+    Ok(wire::text_of(node, "obj_token")?.to_string())
+}
+
+/// The document the page `page` of a knowledge base stands for, as Feishu
+/// calls it: what the page's own link does not say.
+pub async fn document_of_wiki(
+    client: &Arc<dyn HttpClient>,
+    token: &str,
+    page: &str,
+    pause: &Pause,
+) -> Result<String> {
+    document_in_wiki(&wire::ask(client, wiki_request(token, page)?, pause).await?)
+}
+
 /// A picture of a document in Feishu, as fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedPicture {
@@ -126,7 +206,7 @@ fn picture_request(token: &str, file_token: &str) -> Result<Request<AsyncBody>> 
         token,
     )
     .body(AsyncBody::empty())
-    .context("没能写出下载图片的请求")
+    .context("没能写出下载图片或文件的请求")
 }
 
 /// Fetches the pictures `tokens`, one after the other. Each comes with
@@ -153,6 +233,30 @@ pub async fn fetch_pictures(
     fetched
 }
 
+/// Fetches the files `tokens` put into a document in Feishu (a video, a
+/// PDF), one after the other, as [`fetch_pictures`] does pictures: through
+/// the same door, with the same permission.
+pub async fn fetch_files(
+    client: &Arc<dyn HttpClient>,
+    token: &str,
+    tokens: &[String],
+    pause: &Pause,
+) -> Vec<(String, Result<Vec<u8>>)> {
+    let mut fetched = Vec::with_capacity(tokens.len());
+    for (ix, file_token) in tokens.iter().enumerate() {
+        if ix > 0 {
+            pause(BETWEEN_PICTURES).await;
+        }
+        let file = async {
+            let (bytes, _) =
+                wire::fetch(client, picture_request(token, file_token)?, pause).await?;
+            anyhow::Ok(bytes)
+        };
+        fetched.push((file_token.clone(), file.await));
+    }
+    fetched
+}
+
 /// What a picture's file is called after: by the kind the answer says it
 /// is, or by how it begins, and as the common kind where neither tells.
 fn ending_of(kind: Option<&str>, bytes: &[u8]) -> &'static str {
@@ -173,7 +277,21 @@ fn ending_of(kind: Option<&str>, bytes: &[u8]) -> &'static str {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, 0xff, ..] => "jpg",
         [b'G', b'I', b'F', b'8', ..] => "gif",
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "webp",
         [b'B', b'M', ..] => "bmp",
         _ if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => "svg",
         _ => "png",
@@ -226,10 +344,23 @@ mod tests {
         assert_eq!(request.headers()["Authorization"], "Bearer u-1");
         assert_eq!(ending_of(Some("image/jpeg"), b""), "jpg");
         assert_eq!(ending_of(Some("IMAGE/PNG; charset=binary"), b""), "png");
-        assert_eq!(ending_of(Some("application/octet-stream"), b"GIF89a.."), "gif");
+        assert_eq!(
+            ending_of(Some("application/octet-stream"), b"GIF89a.."),
+            "gif"
+        );
         assert_eq!(ending_of(None, b"RIFF....WEBPVP8 "), "webp");
         assert_eq!(ending_of(None, b"<svg xmlns"), "svg");
         assert_eq!(ending_of(None, b"what is this"), "png");
+    }
+
+    #[test]
+    fn who_is_logged_in_is_asked_with_the_users_token() {
+        let request = logged_in_request("u-1").unwrap();
+        assert_eq!(
+            request.uri().to_string(),
+            "https://open.feishu.cn/open-apis/authen/v1/user_info"
+        );
+        assert_eq!(request.headers()["Authorization"], "Bearer u-1");
     }
 
     #[test]
@@ -240,6 +371,7 @@ mod tests {
             text: "# 标题\n\n![](assets/a.png)\n".into(),
             blocks: vec![json!({"block_id": "doc1", "block_type": 1})],
             pictures: BTreeMap::from([("tok".into(), "assets/a.png".into())]),
+            people: BTreeMap::from([("ou_me".into(), "王小明".into())]),
         };
         let written = serde_json::to_string(&counterpart).unwrap();
         assert_eq!(
@@ -248,6 +380,6 @@ mod tests {
         );
         // A field that an older app did not write is empty.
         let older: Counterpart = serde_json::from_str(r#"{"document":"doc1"}"#).unwrap();
-        assert!(older.blocks.is_empty() && older.pictures.is_empty());
+        assert!(older.blocks.is_empty() && older.pictures.is_empty() && older.people.is_empty());
     }
 }
