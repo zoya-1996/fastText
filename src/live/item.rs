@@ -204,7 +204,10 @@ impl Written {
                     .font_family(self.style.font_family(cx))
                     .font_weight(self.style.weight)
                     .text_size(self.style.size)
-                    .line_height(relative(self.style.line_height)),
+                    .line_height(relative(self.style.line_height))
+                    .when(self.style.muted, |editor| {
+                        editor.text_color(cx.theme().muted_foreground)
+                    }),
             )
     }
 }
@@ -284,11 +287,11 @@ impl LiveEditor {
     /// editor holds a cell, and this is not what to ask.
     pub(super) fn region_source(&self, cx: &App) -> Option<(String, Range<usize>)> {
         let region = self.region.as_ref()?;
-        let editor = region.editor.read(cx);
-        let (lead, selection) = (region.lead(), editor.selected_range());
+        let (written, selection) = region.written(cx);
+        let lead = region.lead();
         let at = lead.len();
         Some((
-            format!("{lead}{}", editor.value()),
+            format!("{lead}{written}"),
             selection.start + at..selection.end + at,
         ))
     }
@@ -304,6 +307,9 @@ impl LiveEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The edit tells places in the source: the editor is given every
+        // mark back, and its places are those.
+        self.show_all_marks(window, cx);
         let Some(region) = self.region.as_ref() else {
             return;
         };
@@ -335,29 +341,33 @@ impl LiveEditor {
             window,
             cx,
         );
-        self.select_in_region(selection, cx);
+        self.select_in_region(selection, window, cx);
     }
 
     /// Selects `selection` of the document in the region's editor, as far
-    /// as the editor holds it.
-    fn select_in_region(&mut self, selection: Range<usize>, cx: &mut Context<Self>) {
+    /// as the region reaches.
+    pub(super) fn select_in_region(
+        &mut self,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(region) = self.region.as_ref().filter(|region| region.table.is_none()) else {
             return;
         };
         let start = region.text_start();
-        region.editor.update(cx, |editor, cx| {
-            let end = editor.text().len();
-            let local = |offset: usize| offset.saturating_sub(start).min(end);
-            editor.set_selected_range(local(selection.start)..local(selection.end), cx);
-        });
+        let end = region.written(cx).0.len();
+        let local = |offset: usize| offset.saturating_sub(start).min(end);
+        self.select_written(local(selection.start)..local(selection.end), window, cx);
     }
 
     /// Where the marker of `region` is in the document, if the region is
     /// an item of a list that had text when it was opened and has none
-    /// now.
-    pub(super) fn marker_of_emptied_item(&self, region: &Region, cx: &App) -> Option<Range<usize>> {
-        let lead = region.item.as_ref()?.lead.len();
-        let written = region.editor.read(cx).value();
+    /// now. Likewise the number signs of a heading: with its text gone, a
+    /// heading left behind would be one nobody can see.
+    pub(super) fn lead_of_emptied_region(&self, region: &Region, cx: &App) -> Option<Range<usize>> {
+        let lead = Some(region.lead().len()).filter(|lead| *lead > 0)?;
+        let written = region.written(cx).0;
         let emptied = written.trim().is_empty() && fingerprint(&written) != region.opened_as;
         emptied.then(|| region.range.start..region.range.start + lead)
     }

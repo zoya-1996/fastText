@@ -85,6 +85,8 @@ pub fn with_plain_line_endings(text: &str) -> Cow<'_, str> {
 pub struct DiskStamp {
     modified: Option<SystemTime>,
     length: u64,
+    /// Which file it is, whatever it is called: see [`file_id`].
+    file: Option<(u64, u64)>,
 }
 
 impl DiskStamp {
@@ -94,8 +96,71 @@ impl DiskStamp {
         Some(Self {
             modified: file.modified().ok(),
             length: file.len(),
+            file: file_id(&file),
         })
     }
+}
+
+/// Which file `file` is, so that it is known again under another name: the
+/// disk it is on and its number there. Where the system does not say, none.
+#[cfg(unix)]
+fn file_id(file: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((file.dev(), file.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// What became of a document's file that is no longer where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gone {
+    /// It was renamed, in the folder it was in, to this.
+    Renamed(PathBuf),
+    /// It is nowhere to be found: deleted, moved to the trash or to
+    /// another folder.
+    Deleted,
+    /// Its folder is not there either: a drive taken out, the folder
+    /// renamed or moved. The file may well be back with it, and the
+    /// document stays.
+    FolderAway,
+}
+
+/// Whether nothing is at `path`.
+fn is_missing(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether the file at `path` is gone from a folder that is still there:
+/// deleted, as far as can be told, and not away with its folder.
+pub fn is_deleted(path: &Path) -> bool {
+    is_missing(path) && !path.parent().is_some_and(is_missing)
+}
+
+/// What became of the file that was at `path`, as `known` says it was:
+/// `None` while it is still there, or where whether it is cannot be told.
+fn where_it_went(path: &Path, known: DiskStamp) -> Option<Gone> {
+    if !is_missing(path) {
+        return None;
+    }
+    if path.parent().is_some_and(is_missing) {
+        return Some(Gone::FolderAway);
+    }
+    let renamed = known.file.and_then(|file| {
+        std::fs::read_dir(path.parent()?)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|other| {
+                std::fs::metadata(other)
+                    .ok()
+                    .and_then(|other| file_id(&other))
+                    == Some(file)
+            })
+    });
+    Some(renamed.map_or(Gone::Deleted, Gone::Renamed))
 }
 
 /// Emitted when something the window chrome shows has changed.
@@ -122,6 +187,10 @@ pub struct Document {
     line_ending: LineEnding,
     /// The file as it was when last read or written here.
     disk: Option<DiskStamp>,
+    /// What was found of the file not being where it was, while the
+    /// document stays: deleted while there were changes here not saved,
+    /// which saving puts back where it was, or away with its folder.
+    gone: Option<Gone>,
     /// How many writes of the file are under way. Meanwhile it is this
     /// document that is changing the file, and nothing else is looked for.
     writing: usize,
@@ -254,6 +323,7 @@ impl Document {
             is_dirty: false,
             line_ending,
             disk,
+            gone: None,
             writing: 0,
             reloading: false,
             refresh: None,
@@ -323,6 +393,7 @@ impl Document {
     pub fn moved_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.disk = DiskStamp::of(&path).or(self.disk);
         self.path = Some(path);
+        self.gone = None;
         cx.emit(DocumentEvent::Saved);
         cx.notify();
     }
@@ -337,6 +408,37 @@ impl Document {
     /// What the file holds now, with what it is like, if something else has
     /// written it since this document last read or wrote it. Looked up off
     /// the main thread: the file is only read where it looks different.
+    /// What became of the file, if it is no longer where it was: renamed,
+    /// or nowhere to be found. Nothing is looked for while this document
+    /// is writing it or has never had it.
+    pub fn gone_from_disk(&self, cx: &App) -> Task<Option<Gone>> {
+        let (Some(path), Some(known), false) = (self.path.clone(), self.disk, self.is_writing())
+        else {
+            return Task::ready(None);
+        };
+        cx.background_spawn(async move { where_it_went(&path, known) })
+    }
+
+    /// Whether the file was found not to be where it was, and the document
+    /// stayed: see [`Document::gone`].
+    pub fn is_gone(&self) -> bool {
+        self.gone.is_some()
+    }
+
+    /// What was found of the file not being where it was, while the
+    /// document stays: [`Gone::Deleted`] while there were changes here not
+    /// saved (saving puts the file back), or [`Gone::FolderAway`].
+    pub fn gone(&self) -> Option<&Gone> {
+        self.gone.as_ref()
+    }
+
+    pub fn set_gone(&mut self, gone: Option<Gone>, cx: &mut Context<Self>) {
+        if self.gone != gone {
+            self.gone = gone;
+            cx.notify();
+        }
+    }
+
     pub fn changed_on_disk(&self, cx: &App) -> Task<Option<(String, DiskStamp)>> {
         let (Some(path), Some(known), 0) = (self.path.clone(), self.disk, self.writing) else {
             return Task::ready(None);
@@ -389,6 +491,7 @@ impl Document {
                     .unwrap_or_default();
                 editor.set_selected_range(caret..caret, cx);
             });
+            self.text_set_whole(cx);
         }
         cx.emit(DocumentEvent::Saved);
         cx.notify();
@@ -403,6 +506,7 @@ impl Document {
         let draft = draft.to_string();
         self.editor
             .update(cx, |editor, cx| editor.set_value(draft, window, cx));
+        self.text_set_whole(cx);
         // At once, and not when the editor's event arrives: until then the
         // document would pass for one nothing was written in.
         self.is_dirty = true;
@@ -492,6 +596,12 @@ impl Document {
         }
     }
 
+    /// After the editor was given its text whole (`set_value`), which it
+    /// reports as no change: what the next change is read against.
+    fn text_set_whole(&mut self, cx: &mut Context<Self>) {
+        self.logged_text = self.editor.read(cx).text().clone();
+    }
+
     /// Logs what each change replaced, so the live view can undo it.
     fn on_editor_edits(
         &mut self,
@@ -502,8 +612,23 @@ impl Document {
     ) {
         for (edit, after) in event.edits() {
             let before = std::mem::replace(&mut self.logged_text, after.clone());
-            if self.replaying || edit.old_end_byte > before.len() || edit.new_end_byte > after.len()
-            {
+            // A change is read against the text it was made to. One that
+            // does not fit the text logged before it is not logged: the
+            // text was set some other way, and what it replaced is not
+            // known.
+            let fits = edit.start_byte <= edit.old_end_byte
+                && edit.start_byte <= edit.new_end_byte
+                && edit.old_end_byte <= before.len()
+                && edit.new_end_byte <= after.len()
+                && before.len() - (edit.old_end_byte - edit.start_byte)
+                    == after.len() - (edit.new_end_byte - edit.start_byte)
+                && [edit.start_byte, edit.old_end_byte]
+                    .iter()
+                    .all(|&at| before.is_char_boundary(at))
+                && [edit.start_byte, edit.new_end_byte]
+                    .iter()
+                    .all(|&at| after.is_char_boundary(at));
+            if self.replaying || !fits {
                 continue;
             }
             // An edit may span far more than it changed: committing an input
@@ -876,6 +1001,7 @@ impl Document {
                     this.moving_to = None;
                 }
                 this.disk = written?;
+                this.gone = None;
                 this.line_ending = line_ending;
                 this.path = Some(path);
                 // Typing may have continued while the file was being written.

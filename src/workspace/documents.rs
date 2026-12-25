@@ -260,6 +260,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A document the window was waiting for, if it was.
+        self.documents_are_here(cx);
         let replace_active = self
             .documents
             .get(self.active)

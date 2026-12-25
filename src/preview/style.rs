@@ -193,7 +193,7 @@ fn heading_style(level: u8, font_size: Pixels) -> StyleRefinement {
     StyleRefinement::default()
         .text_size(size)
         .font_weight(FontWeight::SEMIBOLD)
-        .line_height(relative(HEADING_LINE_HEIGHT))
+        .line_height((size * HEADING_LINE_HEIGHT).round())
         .pt(top)
         .pb(bottom)
 }

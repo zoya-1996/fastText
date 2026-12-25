@@ -59,7 +59,16 @@ impl Workspace {
     /// What has to be done on Feishu's side before signing in, a step at
     /// a time, with what each needs carried over ready to be copied.
     fn feishu_steps_card(&self, cx: &mut Context<Self>) -> Div {
-        let scopes = feishu::SCOPES.map(SharedString::from).to_vec();
+        let wiki = self.reads_feishu_wikis();
+        let scopes: Vec<SharedString> = feishu::scopes(wiki)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let to_grant = if wiki {
+            "在应用的“权限管理”里开通下面七项。点“批量导入”，把拷贝到的内容贴进去，可以一次开通。"
+        } else {
+            "在应用的“权限管理”里开通下面六项。点“批量导入”，把拷贝到的内容贴进去，可以一次开通。"
+        };
         let redirect = feishu::redirect_uri(None);
         self.card(cx)
             .py_5()
@@ -85,15 +94,37 @@ impl Workspace {
                 step(
                     "2",
                     "开通权限",
-                    "在应用的“权限管理”里开通下面六项。点“批量导入”，把拷贝到的内容贴进去，可以一次开通。",
+                    to_grant,
                     cx,
                 )
                 .child(to_copy(
                     "feishu-copy-scopes",
                     scopes,
-                    feishu::scopes_to_import(),
+                    feishu::scopes_to_import(wiki),
                     cx,
                 )),
+            )
+            .child(
+                // One leave more, for those who want it: asked of an app
+                // that was not granted it, Feishu lets no one in.
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(step(
+                        "＋",
+                        "也从知识库的链接打开",
+                        "要多一项权限 wiki:wiki:readonly（查看知识库）。先在“权限管理”里开通它并发布，再打开这个开关、重新登录一次。没开通就打开，飞书的授权页会报错，登录不上：关掉它就和原来一样。",
+                        cx,
+                    )))
+                    .child(
+                        div().pt_0p5().flex_shrink_0().child(
+                            Switch::new("feishu-wiki")
+                                .checked(wiki)
+                                .on_click(cx.listener(|this, wiki: &bool, _, cx| {
+                                    this.set_feishu_wikis(*wiki, cx);
+                                })),
+                        ),
+                    ),
             )
             .child(
                 step(

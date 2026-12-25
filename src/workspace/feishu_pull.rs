@@ -11,22 +11,31 @@
 //! rest stays as the user wrote it, however Feishu would write it.
 //!
 //! Nothing is saved: what comes back is a change to the document like any
-//! other, which undo takes back whole.
+//! other, which undo takes back whole. The counterpart the document had
+//! before is kept with the new one for that ([`Held`]): a document that
+//! has nothing of what was brought back is pushed and brought back by the
+//! one before, as if it had not been.
 
 use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
+    h_flex,
+    notification::{Notification, NotificationType},
+    v_flex,
 };
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{
     Workspace,
@@ -49,18 +58,115 @@ const UNDO_KEY: &str = "Ctrl+Z";
 /// place.
 struct PullNote;
 
-/// A counterpart as it is kept on disk: with the file it is the counterpart
+/// How many of the counterparts a document had before are kept with the
+/// one it has.
+const EARLIER_KEPT: usize = 3;
+
+/// What is kept of a document that is in Feishu too: its counterpart, and
+/// the ones it had before each time what was done in Feishu was brought
+/// back to it, the oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Held {
+    pub counterpart: feishu::Counterpart,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Earlier>,
+}
+
+/// A counterpart a document had before what was done in Feishu was brought
+/// back to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Earlier {
+    pub counterpart: feishu::Counterpart,
+    /// The document's text, after its frontmatter, as it was brought into.
+    pub text: String,
+}
+
+impl Held {
+    /// A counterpart with none before it, as a document new in Feishu, or
+    /// new here, has it.
+    pub(super) fn of(counterpart: feishu::Counterpart) -> Self {
+        Self {
+            counterpart,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// What a document whose text, after its frontmatter, is `body` is to
+    /// be pushed and brought back by. What was brought back is not saved,
+    /// and may have been undone, or left behind with the document closed:
+    /// a text that has nothing of it goes by the counterpart from before.
+    /// Going by the new one, a push would take all that was done in Feishu
+    /// for taken back here, and take it back there, unasked.
+    pub(super) fn settled(mut self, body: &str) -> Self {
+        while self
+            .earlier
+            .last()
+            .is_some_and(|earlier| earlier.was_left(&self.counterpart, body))
+        {
+            self.counterpart = self.earlier.pop().unwrap().counterpart;
+        }
+        self
+    }
+
+    /// This with `counterpart` in place of its own, which is kept as the
+    /// one before: for what was done in Feishu having been brought into
+    /// `body`.
+    fn brought_into(mut self, body: &str, counterpart: feishu::Counterpart) -> Self {
+        self.earlier.push(Earlier {
+            counterpart: std::mem::replace(&mut self.counterpart, counterpart),
+            text: body.to_string(),
+        });
+        let over = self.earlier.len().saturating_sub(EARLIER_KEPT);
+        self.earlier.drain(..over);
+        self
+    }
+}
+
+impl Earlier {
+    /// Whether `body` has nothing of what was brought back when this became
+    /// `after`: it is the text that was brought into, or all that was
+    /// brought can still be, and none of it is there.
+    fn was_left(&self, after: &feishu::Counterpart, body: &str) -> bool {
+        let was = markdown::split_frontmatter(&self.counterpart.text).1;
+        let brought = markdown::split_frontmatter(&after.text).1;
+        if was == brought {
+            return false;
+        }
+        if body == self.text {
+            return true;
+        }
+        let merged = markdown::merge(was, body, brought, markdown::Prefer::Ours);
+        // What was brought and written over since is there all the same;
+        // what is not there at all, or is as it was with something else
+        // done to it, is not.
+        let there = merged.same
+            + merged
+                .conflicted
+                .iter()
+                .filter(|conflict| conflict.ours_is_of_theirs())
+                .count();
+        there == 0 && merged.taken + merged.conflicts > 0
+    }
+}
+
+/// What is held of a document as it is kept on disk: with the file it is
 /// of, which the name of its own file stands for.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     file: PathBuf,
-    counterpart: feishu::Counterpart,
+    #[serde(flatten)]
+    held: Held,
 }
 
 /// What was found in Feishu.
-enum Brought {
-    /// The document there is as it was.
-    Nothing,
+pub(super) enum Brought {
+    /// The document there says what it said. Its blocks may not be what
+    /// they were, where what was taken away or put in is written as
+    /// nothing (a board, a file not known): then the counterpart with them,
+    /// which a push is checked against.
+    Nothing {
+        counterpart: Option<feishu::Counterpart>,
+    },
     /// It was changed there.
     Changes {
         /// The user's text as it was when the counterpart was kept.
@@ -95,19 +201,19 @@ fn counterpart_path(folder: &Path, file: &Path) -> PathBuf {
     folder.join(format!("{hash:016x}.json"))
 }
 
-pub(super) fn read_counterpart(folder: &Path, file: &Path) -> Result<feishu::Counterpart> {
+pub(super) fn read_held(folder: &Path, file: &Path) -> Result<Held> {
     let read = std::fs::read(counterpart_path(folder, file)).context("推送时记下的内容找不到了")?;
     let kept: Kept = serde_json::from_slice(&read).context("推送时记下的内容读不懂")?;
     anyhow::ensure!(kept.file == file, "推送时记下的内容是另一篇文档的");
-    Ok(kept.counterpart)
+    Ok(kept.held)
 }
 
-fn write_counterpart(folder: &Path, file: &Path, counterpart: feishu::Counterpart) -> Result<()> {
+pub(super) fn write_held(folder: &Path, file: &Path, held: Held) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let path = counterpart_path(folder, file);
     let kept = Kept {
         file: file.to_path_buf(),
-        counterpart,
+        held,
     };
     // Written whole beside it first: a file cut short by a crash would be
     // no counterpart at all.
@@ -117,9 +223,73 @@ fn write_counterpart(folder: &Path, file: &Path, counterpart: feishu::Counterpar
     Ok(())
 }
 
+/// The files the document `document` of Feishu's is kept as here, going by
+/// what is kept in `folder`: those that are there, the one last pushed or
+/// brought back first. What is kept for a file that is gone from a folder
+/// still there is taken away with it; where the folder is not there
+/// either, it may be on a disk that is not plugged in, and is left.
+pub(super) fn files_of(folder: &Path, document: &str) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    struct Of {
+        file: PathBuf,
+        counterpart: Named,
+    }
+    #[derive(Deserialize)]
+    struct Named {
+        document: String,
+    }
+    let Ok(kept) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in kept.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ending| ending.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(of) = std::fs::read(&path)
+            .ok()
+            .and_then(|read| serde_json::from_slice::<Of>(&read).ok())
+        else {
+            continue;
+        };
+        if of.counterpart.document != document {
+            continue;
+        }
+        if of.file.is_file() {
+            let when = entry.metadata().and_then(|about| about.modified()).ok();
+            files.push((when, of.file));
+        } else if of.file.parent().is_some_and(Path::is_dir) {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+    files.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    files.into_iter().map(|(_, file)| file).collect()
+}
+
 /// The first part of a token, which names a picture fetched by it.
 fn short(token: &str) -> &str {
     token.get(..12).unwrap_or(token)
+}
+
+/// What a file from Feishu named `name` is kept as: its name, with what
+/// a name of a file cannot hold taken out, or one made of its token.
+pub(super) fn file_name(name: &str, token: &str) -> String {
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let name = name.trim_start_matches('.');
+    if name.is_empty() {
+        format!("feishu-{}", short(token))
+    } else {
+        name.to_string()
+    }
 }
 
 /// What there is to say about what Feishu has now that cannot be written
@@ -143,7 +313,7 @@ fn what_was_left_out(before: &feishu::Converted, after: &feishu::Converted) -> V
     let mentions = after.mentions.saturating_sub(before.mentions);
     if mentions > 0 {
         notes.push(format!(
-            "{mentions} 处 @ 的人写成了“@某人”：飞书只给编号，不给名字"
+            "{mentions} 处 @ 的人写成了“@某人”：飞书没给出他们的名字"
         ));
     }
     notes
@@ -151,7 +321,7 @@ fn what_was_left_out(before: &feishu::Converted, after: &feishu::Converted) -> V
 
 /// Lists what the document of `counterpart` is in Feishu now, and finds
 /// what changed there since. Run off the main thread.
-async fn bring_back(
+pub(super) async fn bring_back(
     client: Arc<dyn HttpClient>,
     token: String,
     counterpart: feishu::Counterpart,
@@ -159,11 +329,30 @@ async fn bring_back(
     pause: feishu::Pause,
 ) -> Result<Brought> {
     let blocks = feishu::list_blocks(&client, &token, &counterpart.document, &pause).await?;
+    let people = people_named(
+        &client,
+        &token,
+        &counterpart.document,
+        &blocks,
+        &counterpart.people,
+        &pause,
+    )
+    .await;
     let known = |token: &str| counterpart.pictures.get(token).cloned();
-    let before = feishu::to_markdown(&counterpart.blocks, &known);
-    let after = feishu::to_markdown(&blocks, &known);
+    // Written with the names known then, the user's own taken into it now
+    // shows as Feishu having changed: it is brought in, as any change.
+    let before = feishu::to_markdown(&counterpart.blocks, &known, &counterpart.people);
+    // A file put in in Feishu (a video, say) is written to be fetched.
+    let after = feishu::to_markdown_fetching_files(&blocks, &known, &people);
     if before.text == after.text {
-        return Ok(Brought::Nothing);
+        let same = feishu::is_unchanged(&blocks, &counterpart.blocks, &known);
+        return Ok(Brought::Nothing {
+            counterpart: (!same || people != counterpart.people).then(|| feishu::Counterpart {
+                blocks,
+                people,
+                ..counterpart.clone()
+            }),
+        });
     }
     // Where the two differ is what was done in Feishu. Where the text the
     // user had then differs from Feishu's as it was, it is how each writes
@@ -171,7 +360,8 @@ async fn bring_back(
     // frontmatter is not Feishu's (a push leaves it out, and one kept from
     // before that may have it): only the text after it is merged.
     let was = markdown::split_frontmatter(&counterpart.text).1.to_string();
-    let merged = markdown::merge(&before.text, &was, &after.text, markdown::Prefer::Theirs);
+    let merged =
+        markdown::merge_within_lines(&before.text, &was, &after.text, markdown::Prefer::Theirs);
     let mut notes = what_was_left_out(&before, &after);
 
     // Pictures put in in Feishu: fetched, and kept the way the settings
@@ -180,21 +370,27 @@ async fn bring_back(
     let mut pictures = counterpart.pictures.clone();
     let (mut missing, mut trouble) = (0, None);
     for (file_token, fetched) in feishu::fetch_pictures(&client, &token, &wanted, &pause).await {
-        let placed = fetched.map_err(|error| explain(&error)).and_then(|picture| {
-            let name = format!("feishu-{}.{}", short(&file_token), picture.ending);
-            let placed = plan.place(Picture::Fetched {
-                bytes: picture.bytes,
-                name,
+        let placed = fetched
+            .map_err(|error| explain(&error))
+            .and_then(|picture| {
+                let name = format!("feishu-{}.{}", short(&file_token), picture.ending);
+                let placed = plan.place(Picture::Fetched {
+                    bytes: picture.bytes,
+                    name,
+                });
+                if let Some(trouble) = placed
+                    .trouble
+                    .as_ref()
+                    .filter(|_| !placed.address.is_empty())
+                {
+                    notes.push(trouble.clone());
+                }
+                if placed.address.is_empty() {
+                    Err(placed.trouble.unwrap_or_default())
+                } else {
+                    Ok(placed.address)
+                }
             });
-            if let Some(trouble) = placed.trouble.as_ref().filter(|_| !placed.address.is_empty()) {
-                notes.push(trouble.clone());
-            }
-            if placed.address.is_empty() {
-                Err(placed.trouble.unwrap_or_default())
-            } else {
-                Ok(placed.address)
-            }
-        });
         match placed {
             Ok(address) => {
                 pictures.insert(file_token, address);
@@ -211,7 +407,43 @@ async fn bring_back(
             trouble.unwrap_or_default()
         ));
     }
+    // Files put in in Feishu, a video among them: fetched, and kept beside
+    // the document as pictures are, never uploaded.
+    let wanted: Vec<(String, String)> = feishu::files_to_fetch(&merged.text);
+    let tokens: Vec<String> = wanted.iter().map(|(token, _)| token.clone()).collect();
+    let (mut missing, mut trouble) = (0, None);
+    for (file_token, fetched) in feishu::fetch_files(&client, &token, &tokens, &pause).await {
+        let name = wanted
+            .iter()
+            .find(|(token, _)| *token == file_token)
+            .map(|(_, name)| file_name(name, &file_token))
+            .unwrap_or_default();
+        let kept = fetched
+            .map_err(|error| explain(&error))
+            .and_then(|bytes| plan.keep_file(&bytes, &name));
+        match kept {
+            Ok(address) => {
+                pictures.insert(file_token, address);
+            }
+            Err(why) => {
+                missing += 1;
+                trouble.get_or_insert(why);
+            }
+        }
+    }
+    if missing > 0 {
+        notes.push(format!(
+            "飞书里新加的 {missing} 个文件（视频、附件）没能下载，没有带回来：{}",
+            trouble.unwrap_or_default()
+        ));
+    }
     let text = feishu::with_pictures(&merged.text, &|token| pictures.get(token).cloned());
+    let text = feishu::with_files(&text, &|token| pictures.get(token).cloned());
+    // A group's card brought back is known, as a file is: written as it was
+    // the next time, not taken for one new in Feishu.
+    for (chat, link) in feishu::chats_written(&text) {
+        pictures.entry(chat).or_insert(link);
+    }
     Ok(Brought::Changes {
         was,
         places: merged.taken,
@@ -219,11 +451,54 @@ async fn bring_back(
             text: text.clone(),
             blocks,
             pictures,
+            people,
             ..counterpart
         },
         text,
         notes,
     })
+}
+
+/// The names of the people mentioned in `blocks`, the blocks of
+/// `document`, that are known: those `known` has, and where someone in
+/// them is not known yet, those the document's plain text writes, and the
+/// user's own, asked of Feishu. Where Feishu does not say, they are as
+/// they were.
+async fn people_named(
+    client: &Arc<dyn HttpClient>,
+    token: &str,
+    document: &str,
+    blocks: &[Value],
+    known: &BTreeMap<String, String>,
+    pause: &feishu::Pause,
+) -> BTreeMap<String, String> {
+    let mut people = known.clone();
+    let mentioned = feishu::people_mentioned(blocks);
+    let all_known = |people: &BTreeMap<String, String>| {
+        mentioned.iter().all(|person| people.contains_key(person))
+    };
+    if all_known(&people) {
+        return people;
+    }
+    match feishu::plain_text(client, token, document, pause).await {
+        Ok(plain) => people.extend(
+            feishu::names_in_plain_text(blocks, &plain)
+                .into_iter()
+                .filter(|(person, _)| mentioned.contains(person)),
+        ),
+        Err(error) => eprintln!("fastText: 没能取到文档的纯文本：{error:#}"),
+    }
+    if all_known(&people) {
+        return people;
+    }
+    match feishu::logged_in(client, token, pause).await {
+        Ok(me) if mentioned.contains(&me.id) => {
+            people.insert(me.id, me.name);
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("fastText: 没能问到登录飞书的是谁：{error:#}"),
+    }
+    people
 }
 
 impl Workspace {
@@ -244,8 +519,8 @@ impl Workspace {
             return *kept;
         }
         // Looked at once for each file, and known after.
-        let kept = counterparts_folder()
-            .is_some_and(|folder| counterpart_path(&folder, &file).is_file());
+        let kept =
+            counterparts_folder().is_some_and(|folder| counterpart_path(&folder, &file).is_file());
         self.feishu.kept_for.insert(file, kept);
         kept
     }
@@ -267,24 +542,35 @@ impl Workspace {
         self.feishu.pulling.is_some()
     }
 
-    /// Keeps `counterpart` as what `document` is in Feishu: for the file of
-    /// the document, if it has one, and for as long as the app runs.
+    /// Keeps `counterpart` as what `document` is in Feishu, with none from
+    /// before it: as a document new in Feishu has it.
     pub(super) fn keep_counterpart(
         &mut self,
         document: &Entity<Document>,
         counterpart: feishu::Counterpart,
         cx: &mut Context<Self>,
     ) {
+        self.keep_held(document, Held::of(counterpart), cx);
+    }
+
+    /// Keeps `held` as what `document` is in Feishu: for the file of the
+    /// document, if it has one, and for as long as the app runs.
+    pub(super) fn keep_held(
+        &mut self,
+        document: &Entity<Document>,
+        held: Held,
+        cx: &mut Context<Self>,
+    ) {
         let file = document.read(cx).path().map(Path::to_path_buf);
         if let (Some(file), Some(folder)) = (file, counterparts_folder()) {
             self.feishu.kept_for.insert(file.clone(), true);
-            let kept = counterpart.clone();
-            cx.background_spawn(async move { write_counterpart(&folder, &file, kept) })
+            let kept = held.clone();
+            cx.background_spawn(async move { write_held(&folder, &file, kept) })
                 .detach_and_log_err(cx);
         }
         self.feishu
             .counterparts
-            .insert(document.entity_id(), Arc::new(counterpart));
+            .insert(document.entity_id(), Arc::new(held));
     }
 
     /// Moves what is kept for the file at `old` to its new name.
@@ -306,8 +592,8 @@ impl Workspace {
             let new = new.clone();
             async move {
                 // A file never pushed has nothing kept to move.
-                let counterpart = read_counterpart(&folder, &old).ok()?;
-                write_counterpart(&folder, &new, counterpart).ok()?;
+                let held = read_held(&folder, &old).ok()?;
+                write_held(&folder, &new, held).ok()?;
                 std::fs::remove_file(counterpart_path(&folder, &old)).ok();
                 Some(())
             }
@@ -346,6 +632,9 @@ impl Workspace {
         let title = title_of(&document.read(cx).suggested_file_name());
         let known = self.feishu.counterparts.get(&document.entity_id()).cloned();
         let file = document.read(cx).path().map(Path::to_path_buf);
+        let body = markdown::split_frontmatter(&document.read(cx).text(cx))
+            .1
+            .to_string();
         if known.is_none() && !self.can_pull_from_feishu(cx) {
             window.push_notification(
                 Notification::info(format!(
@@ -359,24 +648,27 @@ impl Workspace {
         let plan = self.picture_plan(&document, cx);
         let client = cx.http_client();
         let pause = pause(cx);
-        window.push_notification(
-            Notification::info(format!("正在从飞书拉回“{title}”的改动…"))
-                .id::<PullNote>()
-                .autohide(false),
-            cx,
-        );
+        // That it is going on is shown by the button turning; a notice of
+        // it, taken over by the one of how it went, came in twice.
         self.feishu.pulling = Some(cx.spawn_in(window, async move |this, cx| {
             let session =
                 fresh_session(&this, session, app, client.clone(), pause.clone(), cx).await;
             let outcome = match session {
                 Ok(session) => {
                     cx.background_spawn(async move {
-                        let counterpart = match (known, folder, file) {
+                        let held = match (known, folder, file) {
                             (Some(known), _, _) => (*known).clone(),
-                            (None, Some(folder), Some(file)) => read_counterpart(&folder, &file)?,
+                            (None, Some(folder), Some(file)) => read_held(&folder, &file)?,
                             _ => anyhow::bail!("推送时记下的内容找不到了"),
                         };
-                        bring_back(client, session.access_token, counterpart, plan, pause).await
+                        // What was brought back before and undone since is
+                        // brought back again.
+                        let held = held.settled(&body);
+                        let counterpart = held.counterpart.clone();
+                        let brought =
+                            bring_back(client, session.access_token, counterpart, plan, pause)
+                                .await?;
+                        Ok((brought, held))
                     })
                     .await
                 }
@@ -394,14 +686,14 @@ impl Workspace {
         &mut self,
         document: Entity<Document>,
         title: String,
-        outcome: Result<Brought>,
+        outcome: Result<(Brought, Held)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.feishu.pulling = None;
         window.remove_notification::<PullNote>(cx);
         cx.notify();
-        let brought = match outcome {
+        let (brought, from) = match outcome {
             Ok(brought) => brought,
             Err(error) => {
                 let mut why = explain(&error);
@@ -413,48 +705,98 @@ impl Workspace {
                     self.show_feishu_settings(window, cx);
                 }
                 window.push_notification(
-                    Notification::error(format!("没能从飞书拉回“{title}”：{why}"))
-                        .id::<PullNote>()
-                        .autohide(false),
+                    crate::ui::notice(
+                        NotificationType::Error,
+                        format!("没能从飞书拉回“{title}”：{why}"),
+                        Vec::new(),
+                        None,
+                    )
+                    .id::<PullNote>()
+                    .autohide(false),
                     cx,
                 );
                 return;
             }
         };
-        let Brought::Changes {
-            was,
-            text,
-            places,
-            counterpart,
-            notes,
-        } = brought
-        else {
-            window.push_notification(
-                Notification::info(format!("飞书上的“{title}”没有新的改动。")).id::<PullNote>(),
-                cx,
-            );
-            return;
+        let pulled = match brought {
+            Brought::Changes {
+                was,
+                text,
+                places,
+                counterpart,
+                notes,
+            } => Pulled {
+                was,
+                text,
+                places,
+                counterpart,
+                notes,
+                from,
+            },
+            Brought::Nothing { counterpart } => {
+                // Nothing to bring, and nothing either that a push would
+                // then take for a change not brought.
+                if let Some(counterpart) = counterpart {
+                    let held = Held {
+                        counterpart,
+                        earlier: from.earlier,
+                    };
+                    self.keep_held(&document, held, cx);
+                }
+                window.push_notification(
+                    Notification::info(format!("飞书上的“{title}”没有新的改动。")).id::<PullNote>(),
+                    cx,
+                );
+                return;
+            }
         };
-        let Some(open) = self
-            .documents
-            .iter()
-            .find(|open| open.document == document)
-        else {
+        self.bring_in(document, title, pulled, None, window, cx);
+    }
+
+    /// Puts what was done in Feishu into the document. What was written
+    /// here since the last time is kept: what was done in Feishu goes where
+    /// nothing was changed here. Where both changed the same lines, the
+    /// user says whose stays: `prefer`, or when that is not said yet, they
+    /// are asked first.
+    fn bring_in(
+        &mut self,
+        document: Entity<Document>,
+        title: String,
+        pulled: Pulled,
+        prefer: Option<markdown::Prefer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.documents.iter().find(|open| open.document == document) else {
             // Closed meanwhile: there is nothing to bring it back to, and
             // what is kept stays as it was, for the next time.
             return;
         };
         let live = open.live.clone();
 
-        // What was written here since the last time is kept: what was done
-        // in Feishu goes where nothing was changed here. The frontmatter is
-        // this document's, whatever Feishu has.
+        // The frontmatter is this document's, whatever Feishu has.
         let now = document.read(cx).text(cx).to_string();
         let (frontmatter, body) = markdown::split_frontmatter(&now);
-        let (result, places, conflicts) = if body == was {
-            (text.clone(), places, 0)
+        let (result, places, conflicts) = if body == pulled.was {
+            (pulled.text.clone(), pulled.places, 0)
         } else {
-            let merged = markdown::merge(&was, body, &text, markdown::Prefer::Ours);
+            let merged = markdown::merge(
+                &pulled.was,
+                body,
+                &pulled.text,
+                prefer.unwrap_or(markdown::Prefer::Ours),
+            );
+            if merged.conflicts > 0 && prefer.is_none() {
+                self.ask_whose_stays(
+                    document,
+                    title,
+                    Some(pulled),
+                    &merged.conflicted,
+                    window,
+                    cx,
+                );
+                return;
+            }
             (merged.text, merged.taken, merged.conflicts)
         };
         let result = format!("{frontmatter}{result}");
@@ -465,59 +807,267 @@ impl Workspace {
             // the text, which a change of a word for one as long keeps.
             live.update(cx, |live, cx| live.reset(window, cx));
         }
-        self.keep_counterpart(&document, counterpart, cx);
+        // What the document went by before is kept with what it goes by
+        // now, for where this is undone.
+        let held = if changed {
+            pulled.from.brought_into(body, pulled.counterpart)
+        } else {
+            Held {
+                counterpart: pulled.counterpart,
+                earlier: pulled.from.earlier,
+            }
+        };
+        self.keep_held(&document, held, cx);
 
-        let mut message = if changed {
-            format!("已把飞书上的改动拉回“{title}”，改了 {places} 处。还没有保存，可以撤销（{UNDO_KEY}）。")
+        // What was done comes first; whose stays where both changed, and
+        // what could not be brought, are under it, opened when asked for.
+        let headline = if changed {
+            format!(
+                "已把飞书上的改动拉回“{title}”，改了 {places} 处。还没有保存，可以撤销（{UNDO_KEY}）。"
+            )
         } else {
             format!("飞书上对“{title}”的改动，这里已经都有了。")
         };
+        let mut details = Vec::new();
         if conflicts > 0 {
-            message.push_str(&format!(
-                "\n有 {conflicts} 处这里和飞书都改了，留下了这里的写法。"
-            ));
+            let side = match prefer {
+                Some(markdown::Prefer::Theirs) => "飞书",
+                _ => "本地",
+            };
+            details.push(format!("两边都改了的 {conflicts} 处，以{side}为准。"));
         }
-        for note in &notes {
-            message.push('\n');
-            message.push_str(note);
-        }
-        let mut notification = Notification::success(message).id::<PullNote>();
-        if conflicts > 0 {
-            // Feishu's way of the places both changed is a tab away.
-            let workspace = cx.entity().downgrade();
-            notification = notification.autohide(false).action(move |_, _, _| {
-                let (workspace, text, title) = (workspace.clone(), text.clone(), title.clone());
-                Button::new("feishu-version")
-                    .primary()
-                    .small()
-                    .label("看飞书上的写法")
-                    .on_click(move |_, window, cx| {
-                        _ = workspace.update(cx, |this, cx| {
-                            this.open_feishu_version(&title, text.clone(), window, cx);
-                        });
-                    })
-            });
-        } else if !notes.is_empty() {
-            notification = notification.autohide(false);
-        }
+        details.extend(pulled.notes.iter().cloned());
+        let stays = !details.is_empty();
+        let notification = crate::ui::notice(NotificationType::Success, headline, details, None)
+            .id::<PullNote>()
+            .autohide(!stays);
         window.push_notification(notification, cx);
     }
 
-    /// Opens `text`, the document as Feishu has it, in a tab of its own.
-    pub fn open_feishu_version(
+    /// Asks whose way stays where both changed the same lines, showing
+    /// what each side says there, and then brings in what was pulled that
+    /// way. Asked off, nothing is brought, and the next pull asks again.
+    fn ask_whose_stays(
         &mut self,
-        title: &str,
-        text: String,
+        document: Entity<Document>,
+        title: String,
+        pulled: Option<Pulled>,
+        conflicted: &[markdown::Conflict],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.add_document(None, text, window, cx);
-        let name = format!("{title}（飞书）");
-        self.active_document()
-            .update(cx, |document, _| document.set_untitled_name(name));
-        self.update_window_title(window, cx);
-        cx.notify();
+        let places: Rc<[(SharedString, SharedString)]> = conflicted
+            .iter()
+            .map(|conflict| (as_shown(&conflict.ours), as_shown(&conflict.theirs)))
+            .collect();
+        let long = places
+            .iter()
+            .any(|(ours, theirs)| is_long(ours) || is_long(theirs));
+        let heading: SharedString =
+            format!("“{title}”有 {} 处这里和飞书都改了", places.len()).into();
+        // Answered once: what was pulled goes with the first answer.
+        let pulled = Rc::new(RefCell::new(pulled));
+        let workspace = cx.entity().downgrade();
+        let choose = move |prefer: markdown::Prefer| {
+            let (pulled, workspace) = (pulled.clone(), workspace.clone());
+            let (document, title) = (document.clone(), title.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                window.remove_notification::<PullNote>(cx);
+                let Some(pulled) = pulled.borrow_mut().take() else {
+                    return;
+                };
+                _ = workspace.update(cx, |this, cx| {
+                    this.bring_in(
+                        document.clone(),
+                        title.clone(),
+                        pulled,
+                        Some(prefer),
+                        window,
+                        cx,
+                    );
+                });
+            }
+        };
+        let (theirs, ours) = (
+            Rc::new(choose(markdown::Prefer::Theirs)),
+            Rc::new(choose(markdown::Prefer::Ours)),
+        );
+        let full = Rc::new(Cell::new(false));
+        // Asked where everything else about Feishu is said, and as it is
+        // said: the document stays in reach meanwhile, and an answer is
+        // put into it as it is then.
+        let question = Notification::new()
+            .with_type(NotificationType::Warning)
+            .title(heading)
+            .id::<PullNote>()
+            .autohide(false)
+            .content(move |_, _, cx| {
+                let open = full.get();
+                let muted = cx.theme().muted_foreground;
+                let surface = cx.theme().muted;
+                let radius = cx.theme().radius;
+                // Until all is asked for, a long side is shown by its
+                // start. (Cut here and not by `line_clamp`, which once
+                // drawn kept its two lines when taken off.)
+                let side = |label: &'static str, text: &SharedString| {
+                    let shown = if open { text.clone() } else { start_of(text) };
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(muted).child(label))
+                        .child(div().text_sm().child(shown))
+                };
+                let toggle = long.then(|| {
+                    let full = full.clone();
+                    Button::new("pull-conflicts-all")
+                        .ghost()
+                        .xsmall()
+                        .label(if open { "收起" } else { "展开全部" })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            full.set(!full.get());
+                            cx.notify();
+                        }))
+                });
+                let (theirs, ours) = (theirs.clone(), ours.clone());
+                v_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("其余没冲突的改动都会照常拉回。不管选哪边，都可以撤销。"),
+                    )
+                    .child(
+                        v_flex()
+                            .id(if open {
+                                "pull-conflicts-full"
+                            } else {
+                                "pull-conflicts"
+                            })
+                            .test_support()
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .children(places.iter().map(|(here, there)| {
+                                v_flex()
+                                    .gap_2()
+                                    .p_2p5()
+                                    .rounded(radius)
+                                    .bg(surface)
+                                    .child(side("本地", here))
+                                    .child(side("飞书", there))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .gap_2()
+                            // The toggle under the places it opens, the
+                            // answers where the eye ends.
+                            .child(div().flex_1().ml(px(-6.)).children(toggle))
+                            .child(
+                                Button::new("pull-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| {
+                                        window.remove_notification::<PullNote>(cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("pull-ours")
+                                    .small()
+                                    .label(WITH_LOCAL)
+                                    .on_click(move |event, window, cx| ours(event, window, cx)),
+                            )
+                            .child(
+                                Button::new("pull-theirs")
+                                    .primary()
+                                    .small()
+                                    .label(WITH_FEISHU)
+                                    .on_click(move |event, window, cx| theirs(event, window, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            });
+        window.push_notification(question, cx);
     }
+}
+
+impl Workspace {
+    /// The question of whose way stays, about `conflicted`, with nothing
+    /// pulled behind it: for the snapshot tool to show it. An answer only
+    /// closes it.
+    pub fn show_whose_stays(
+        &mut self,
+        title: &str,
+        conflicted: &[markdown::Conflict],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = self.active_document().clone();
+        self.ask_whose_stays(document, title.to_string(), None, conflicted, window, cx);
+    }
+}
+
+/// The answers to whose way stays where both changed the same lines.
+const WITH_FEISHU: &str = "以飞书为准";
+const WITH_LOCAL: &str = "以本地为准";
+
+/// How much of what a side says of a place is shown until all is asked
+/// for: about two lines of a notification, counted in characters of Chinese
+/// (one of ASCII is half), and no more than two lines of the text.
+const SHOWN_WIDTH: usize = 40;
+const SHOWN_LINES: usize = 2;
+
+/// What was pulled, to be put into the document.
+struct Pulled {
+    was: String,
+    text: String,
+    places: usize,
+    counterpart: feishu::Counterpart,
+    notes: Vec<String>,
+    /// What the document went by as this was pulled.
+    from: Held,
+}
+
+/// What a side says of a place both changed, as it is shown: all of it,
+/// or that it was taken away.
+fn as_shown(text: &str) -> SharedString {
+    let text = text.trim_matches('\n');
+    if text.trim().is_empty() {
+        "（删掉了）".into()
+    } else {
+        text.to_string().into()
+    }
+}
+
+/// Whether `text` is more than is shown before all is asked for.
+fn is_long(text: &str) -> bool {
+    start_of(text).as_ref() != text
+}
+
+/// The start of `text` shown before all is asked for, with `…` where it
+/// goes on.
+fn start_of(text: &str) -> SharedString {
+    let mut halves = 0;
+    let mut shown = String::new();
+    for (ix, line) in text.lines().enumerate() {
+        if ix == SHOWN_LINES {
+            return format!("{}…", shown.trim_end()).into();
+        }
+        if ix > 0 {
+            shown.push('\n');
+        }
+        for c in line.chars() {
+            halves += if c.is_ascii() { 1 } else { 2 };
+            if halves > SHOWN_WIDTH * 2 {
+                return format!("{}…", shown.trim_end()).into();
+            }
+            shown.push(c);
+        }
+    }
+    text.to_string().into()
 }
 
 #[cfg(test)]
@@ -526,14 +1076,99 @@ mod tests {
 
     use super::*;
 
+    fn standing_for(text: &str) -> feishu::Counterpart {
+        feishu::Counterpart {
+            document: "doc".into(),
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_text_with_nothing_of_what_was_brought_back_goes_by_what_was_kept_before() {
+        let pushed = "一\n\n二\n\n三\n";
+        let brought = "一，飞书改\n\n二\n\n三\n\n飞书加\n";
+        let held = Held::of(standing_for(pushed)).brought_into(pushed, standing_for(brought));
+        assert_eq!(held.counterpart.text, brought);
+        let goes_by = |body: &str| held.clone().settled(body).counterpart.text;
+
+        // With what was brought in it, and with more written since.
+        assert_eq!(goes_by(brought), brought);
+        assert_eq!(
+            goes_by("一，飞书改\n\n二，这里改\n\n三\n\n飞书加\n"),
+            brought
+        );
+        // One of the two changed back by hand: the other is still there.
+        assert_eq!(goes_by("一\n\n二\n\n三\n\n飞书加\n"), brought);
+        // As it was brought into; and so with something else written.
+        assert_eq!(goes_by(pushed), pushed);
+        assert_eq!(goes_by("一\n\n二，这里改\n\n三\n"), pushed);
+        assert!(held.clone().settled(pushed).earlier.is_empty());
+
+        // Brought back twice, and all of it left: by the first.
+        let again = "一，飞书改\n\n二\n\n三，飞书又改\n\n飞书加\n";
+        let twice = held.clone().brought_into(brought, standing_for(again));
+        assert_eq!(twice.clone().settled(again).counterpart.text, again);
+        assert_eq!(twice.clone().settled(brought).counterpart.text, brought);
+        assert_eq!(twice.clone().settled(pushed).counterpart.text, pushed);
+
+        // Only so many are kept, the oldest going first.
+        let mut many = Held::of(standing_for("0\n"));
+        for round in 1..=EARLIER_KEPT + 2 {
+            let before = many.counterpart.text.clone();
+            many = many.brought_into(&before, standing_for(&format!("{round}\n")));
+        }
+        assert_eq!(many.earlier.len(), EARLIER_KEPT);
+        assert_eq!(many.earlier[0].counterpart.text, "2\n");
+    }
+
+    #[test]
+    fn what_is_held_is_read_as_it_was_kept_before_there_was_more_to_it() {
+        // As written before the earlier ones were kept: the file and the
+        // counterpart alone.
+        let kept: Kept =
+            serde_json::from_str(r#"{"file":"/a.md","counterpart":{"document":"doc","url":"","text":"一\n","blocks":[],"pictures":{},"people":{}}}"#)
+                .unwrap();
+        assert_eq!(kept.held, Held::of(standing_for("一\n")));
+        // And written without them where there are none.
+        let written = serde_json::to_string(&Kept {
+            file: "/a.md".into(),
+            held: Held::of(standing_for("一\n")),
+        })
+        .unwrap();
+        assert!(!written.contains("earlier"), "{written}");
+        let with = Held::of(standing_for("一\n")).brought_into("一\n", standing_for("二\n"));
+        let written = serde_json::to_string(&Kept {
+            file: "/a.md".into(),
+            held: with.clone(),
+        })
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Kept>(&written).unwrap().held, with);
+    }
+
+    #[test]
+    fn a_side_of_a_place_both_changed_is_shown_whole() {
+        assert_eq!(as_shown("\n第二段\n").as_ref(), "第二段");
+        assert_eq!(as_shown("\n\n").as_ref(), "（删掉了）");
+        assert!(!is_long("第二段"));
+        assert!(!is_long("一\n二"));
+        let long = "很长的一段".repeat(20);
+        assert!(is_long(&long));
+        let start = start_of(&long);
+        assert!(start.ends_with('…') && start.chars().count() == SHOWN_WIDTH + 1);
+        assert_eq!(start_of("一\n二\n三").as_ref(), "一\n二…");
+        assert_eq!(start_of("第二段").as_ref(), "第二段");
+    }
+
     #[test]
     fn a_counterpart_is_kept_under_its_files_name_and_read_back_for_it_alone() {
-        let folder = std::env::temp_dir().join(format!(
-            "fasttext-counterparts-{}",
-            std::process::id()
-        ));
+        let folder =
+            std::env::temp_dir().join(format!("fasttext-counterparts-{}", std::process::id()));
         let file = Path::new("/notes/周报.md");
-        assert_eq!(counterpart_path(&folder, file), counterpart_path(&folder, file));
+        assert_eq!(
+            counterpart_path(&folder, file),
+            counterpart_path(&folder, file)
+        );
         assert_ne!(
             counterpart_path(&folder, file),
             counterpart_path(&folder, Path::new("/notes/月报.md"))
@@ -543,15 +1178,15 @@ mod tests {
             text: "# 周报\n".into(),
             ..Default::default()
         };
-        write_counterpart(&folder, file, counterpart.clone()).unwrap();
-        assert_eq!(read_counterpart(&folder, file).unwrap(), counterpart);
+        write_held(&folder, file, Held::of(counterpart.clone())).unwrap();
+        assert_eq!(read_held(&folder, file).unwrap(), Held::of(counterpart));
         // A file whose name is the same hash is not taken for this one's.
         std::fs::copy(
             counterpart_path(&folder, file),
             counterpart_path(&folder, Path::new("/elsewhere.md")),
         )
         .unwrap();
-        assert!(read_counterpart(&folder, Path::new("/elsewhere.md")).is_err());
+        assert!(read_held(&folder, Path::new("/elsewhere.md")).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -568,7 +1203,7 @@ mod tests {
             what_was_left_out(&before, &after),
             [
                 "飞书里新加的 1 个电子表格、2 个画板没法写成 Markdown，没有带回来",
-                "2 处 @ 的人写成了“@某人”：飞书只给编号，不给名字",
+                "2 处 @ 的人写成了“@某人”：飞书没给出他们的名字",
             ]
         );
         assert!(what_was_left_out(&after, &after).is_empty());
@@ -577,7 +1212,11 @@ mod tests {
     #[test]
     fn the_colors_behind_text_in_feishu_are_the_apps_own_highlights() {
         for color in feishu::HIGHLIGHT_COLORS {
-            assert!(super::super::HIGHLIGHTS.iter().any(|(_, kept, _, _)| *kept == color));
+            assert!(
+                super::super::HIGHLIGHTS
+                    .iter()
+                    .any(|(_, kept, _, _)| *kept == color)
+            );
         }
     }
 }

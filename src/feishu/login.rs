@@ -90,15 +90,16 @@ pub fn new_state() -> String {
     format!("{:016x}{:016x}", part(1), part(2))
 }
 
-/// The page of Feishu's on which the user says the app may act for them.
-pub fn authorize_url(app_id: &str, redirect_uri: &str, state: &str) -> String {
+/// The page of Feishu's on which the user says the app may act for them;
+/// with `wiki`, for reading knowledge bases as well.
+pub fn authorize_url(app_id: &str, redirect_uri: &str, state: &str, wiki: bool) -> String {
     format!(
         "{ACCOUNTS}/open-apis/authen/v1/authorize?{}",
         wire::form(&[
             ("client_id", app_id.trim()),
             ("response_type", "code"),
             ("redirect_uri", redirect_uri),
-            ("scope", &SCOPES.join(" ")),
+            ("scope", &super::scopes(wiki).join(" ")),
             ("state", state),
         ])
     )
@@ -362,6 +363,16 @@ impl Session {
             .collect()
     }
 
+    /// Whether it may be let read knowledge bases: it was allowed to, or
+    /// Feishu did not say what was allowed.
+    pub fn may_read_wikis(&self) -> bool {
+        let allowed: Vec<&str> = self.scope.split_whitespace().collect();
+        allowed.is_empty()
+            || ["wiki:wiki:readonly", "wiki:wiki", "wiki:node:read"]
+                .iter()
+                .any(|scope| allowed.contains(scope))
+    }
+
     /// As it is kept between launches.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
@@ -497,7 +508,15 @@ mod tests {
 
     #[test]
     fn the_user_is_sent_to_feishus_page_with_what_is_asked_of_them() {
-        let url = authorize_url(" cli_a1b2 ", &redirect_uri(None), "st4te");
+        let url = authorize_url(" cli_a1b2 ", &redirect_uri(None), "st4te", false);
+        // Knowledge bases are asked for only where the user said to: an
+        // app not granted that leave would let no one in.
+        assert!(!url.contains("wiki"));
+        let with_wiki = authorize_url("cli_a1b2", &redirect_uri(None), "st4te", true);
+        assert!(
+            with_wiki.contains("%20wiki%3Awiki%3Areadonly&"),
+            "{with_wiki}"
+        );
         assert_eq!(
             url,
             "https://accounts.feishu.cn/open-apis/authen/v1/authorize\

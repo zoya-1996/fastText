@@ -10,12 +10,15 @@
 //! A table is the exception to "shown as its source": it stays a table and
 //! opens one cell at a time, see [`table`].
 
+mod heading;
 mod item;
 mod link;
+mod marks;
 mod parse;
 mod picture;
 mod pointer;
 mod render;
+mod selection;
 mod slash;
 mod style;
 mod table;
@@ -32,6 +35,7 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::{SelectDown, SelectUp};
 use gpui_kit::base::text::editor_host::{
     BlockNode, FlowPosition, LinkMark, RenderContext, parse_markdown,
 };
@@ -111,6 +115,12 @@ struct Region {
     /// For an item of a list, whose marker stays as it is drawn: the
     /// editor holds what comes after it. See [`item`].
     item: Option<item::OpenItem>,
+    /// For a heading, whose number signs are not shown: the editor holds
+    /// what the heading says. See [`heading`].
+    heading: Option<heading::OpenHeading>,
+    /// For anything but code and the like: the marks of its inline
+    /// elements, which the editor is shown without. See [`marks`].
+    marks: Option<marks::Marks>,
     range: Range<usize>,
     /// How many blocks are above it, which is also its row.
     row: usize,
@@ -123,7 +133,8 @@ struct Region {
     in_list: bool,
     /// As [`Block::rooms`].
     rooms: usize,
-    /// Hash of what the editor was opened with.
+    /// Hash of what the region said when it was opened, after what it
+    /// opens with: of its source, whatever of it the editor shows.
     opened_as: u64,
     /// Height of the rendered block the region took the place of.
     replaced_height: Option<Pixels>,
@@ -142,9 +153,14 @@ struct Region {
 
 impl Region {
     /// What the region's source opens with that its editor does not hold:
-    /// the marker of an item of a list, and for anything else nothing.
+    /// the marker of an item of a list, the number signs of a heading, and
+    /// for anything else nothing.
     fn lead(&self) -> &str {
-        self.item.as_ref().map_or("", |item| item.lead.as_str())
+        match (&self.item, &self.heading) {
+            (Some(item), _) => item.lead.as_str(),
+            (None, Some(heading)) => heading.lead.as_str(),
+            (None, None) => "",
+        }
     }
 
     /// Where in the document what the editor holds begins. Not for a
@@ -286,6 +302,10 @@ pub struct LiveEditor {
     /// This frame's context for rendering blocks, built once per frame.
     render_context: Option<RenderContext>,
     pending_click: Option<PendingClick>,
+    /// Where the caret was when that press was made, for the status bar
+    /// to go on showing until the press has put the caret where it goes:
+    /// see `caret_shown`.
+    caret_before_press: Option<usize>,
     /// The button that press was made with: the left one, or the right
     /// one, which asks for the menu of the editor that is about to open.
     pending_button: MouseButton,
@@ -325,6 +345,29 @@ pub struct LiveEditor {
     /// Whether all of the document is selected (`select_all`): no block is
     /// open, and every one is drawn as selected.
     all_selected: bool,
+    /// Whole blocks selected, as a selection that went past the block it
+    /// began in is: no block is open, and these are drawn as selected. See
+    /// [`selection`].
+    selected_blocks: Option<selection::BlockSpan>,
+    /// A press of the left button is held that may become a drag across
+    /// blocks, and where it was made.
+    dragging: bool,
+    dragged_from: Point<Pixels>,
+    /// A press of the left button is held, on anything: until it is over
+    /// the marks of inline elements stay as they are, see [`marks`].
+    pointer_held: bool,
+    /// A press of the left button is only just over, and another may
+    /// follow it: see `press_is_over`. And what waits for it to settle.
+    press_settling: bool,
+    press_settles: Option<Task<()>>,
+    /// What was selected in the editor, and how long its text was, when
+    /// that press was over: a key since has made it otherwise.
+    press_left: Option<(Range<usize>, usize)>,
+    /// The letter the last press of the left button was on, if it was on
+    /// one of the block that is open: where the press was, where the
+    /// letter is in what the block says, and how long that was. The second
+    /// press of two is for the word of that letter, see `aim_double_press`.
+    pressed_letter: Option<(Point<Pixels>, usize, usize)>,
     /// The link the pointer rests on in the text that is drawn, and what
     /// waits to show or put away its card; see `on_pointer_move_for_links`.
     hovered_link: Option<link::HoveredLink>,
@@ -365,6 +408,7 @@ impl LiveEditor {
             options,
             render_context: None,
             pending_click: None,
+            caret_before_press: None,
             pending_button: MouseButton::Left,
             gutter: px(6.),
             region_background: None,
@@ -379,6 +423,14 @@ impl LiveEditor {
             link_card_bounds: Rc::default(),
             pressed_link: None,
             all_selected: false,
+            selected_blocks: None,
+            dragging: false,
+            dragged_from: Point::default(),
+            pointer_held: false,
+            press_settling: false,
+            press_settles: None,
+            press_left: None,
+            pressed_letter: None,
             hovered_link: None,
             hover_task: None,
             table_menu: None,
@@ -502,20 +554,20 @@ impl LiveEditor {
 
     /// The editor of the block that is open. It holds the block's source,
     /// but for an item of a list, whose marker stays as it is drawn and is
-    /// not in it, and for a table, of which it holds a cell.
+    /// not in it, for a heading, whose number signs are not in it either,
+    /// and for a table, of which it holds a cell; and without the marks of
+    /// the inline elements the caret is not at. See [`Self::open_source`]
+    /// for the source.
     pub fn region_editor(&self) -> Option<&Entity<EditorState>> {
         Some(&self.region.as_ref()?.editor)
     }
 
-    /// The source of the block that is open, the marker of an item
-    /// included; of a table, the cell that is open.
+    /// The source of the block that is open, the marker of an item and
+    /// the number signs of a heading included; of a table, the cell that
+    /// is open.
     pub fn open_source(&self, cx: &App) -> Option<String> {
         let region = self.region.as_ref()?;
-        Some(format!(
-            "{}{}",
-            region.lead(),
-            region.editor.read(cx).value()
-        ))
+        Some(format!("{}{}", region.lead(), region.written(cx).0))
     }
 
     /// The part of the window the rows scroll in.
@@ -570,6 +622,7 @@ impl LiveEditor {
         if self.region.is_some() {
             self.close(window, cx);
         }
+        self.selected_blocks = None;
         self.all_selected = true;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -593,7 +646,8 @@ impl LiveEditor {
 
     /// Lets go of all of the document, leaving nothing selected.
     pub(super) fn let_go_of_all(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.all_selected) {
+        let blocks = self.selected_blocks.take().is_some();
+        if std::mem::take(&mut self.all_selected) || blocks {
             cx.notify();
         }
     }
@@ -633,14 +687,29 @@ impl LiveEditor {
     /// The caret as a byte offset into the document.
     pub fn caret_offset(&self, cx: &App) -> Option<usize> {
         let region = self.region.as_ref()?;
-        let editor = region.editor.read(cx);
         Some(match &region.table {
             Some(open) => {
-                let offset = open.caret_offset(&editor.value(), editor.cursor());
+                let offset = open.caret_offset(&region.written(cx).0, region.caret(cx));
                 (region.range.start + offset).min(region.range.end)
             }
-            None => region.text_start() + editor.cursor(),
+            None => region.text_start() + region.caret(cx),
         })
+    }
+
+    /// The caret as the status bar is to tell of it. A press that opened a
+    /// block has yet to put the caret where it was made; until it has, the
+    /// caret is told where it was before, not at the head of the block,
+    /// where the editor has it for the frame or two in between.
+    pub fn caret_shown(&self, cx: &App) -> Option<usize> {
+        match self.pending_click {
+            Some(_) => self.caret_before_press,
+            None => self.caret_offset(cx),
+        }
+    }
+
+    /// Whether a press that opened a block has yet to be made on it.
+    pub fn press_is_pending(&self) -> bool {
+        self.pending_click.is_some()
     }
 
     /// The offset of the block at the top of the viewport.
@@ -706,7 +775,7 @@ impl LiveEditor {
     fn rows_before(&self, cx: &App) -> RowsBefore {
         let region = self.region.as_ref().and_then(|region| {
             let height = self.list.bounds_for_item(region.row)?.size.height;
-            let unchanged = fingerprint(&region.editor.read(cx).value()) == region.opened_as;
+            let unchanged = fingerprint(&region.written(cx).0) == region.opened_as;
             Some((
                 region.row,
                 height,
@@ -743,6 +812,7 @@ impl LiveEditor {
     /// text was changed by something other than this view.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.all_selected = false;
+        self.selected_blocks = None;
         self.region = None;
         self.pending_click = None;
         self.reload(cx);
@@ -1014,6 +1084,22 @@ impl LiveEditor {
                 });
             } else {
                 self.list.scroll_by(grown);
+                // A row just put into the list has no height until it is
+                // laid out, and the list, stopping where such a row
+                // begins, takes the place after it. Asked to go up from
+                // the top of the page, where there is nowhere to go, it
+                // left the first row out of view: a title half a point
+                // higher open than drawn, and for a frame the whole page
+                // stood a title higher, until the press was repeated and
+                // found what was pressed gone from under the pointer (the
+                // user's recording has that frame three times over).
+                // Going up never ends further down.
+                if self.list.logical_scroll_top().item_ix > top.item_ix {
+                    self.list.scroll_to(ListOffset {
+                        item_ix: top.item_ix,
+                        offset_in_item: px(0.),
+                    });
+                }
             }
         }
 
@@ -1044,32 +1130,49 @@ impl LiveEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let mut offsets = [offset];
+        self.settle_region_keeping(&mut offsets, window, cx);
+        offsets[0]
+    }
+
+    /// As [`Self::settle_region`], for several offsets of the document at
+    /// once: each is moved along with the text around it.
+    fn settle_region_keeping(
+        &mut self,
+        offsets: &mut [usize],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shift_all = |offsets: &mut [usize], edit: &TextEdit| {
+            for offset in offsets.iter_mut() {
+                *offset = shifted(*offset, edit);
+            }
+        };
         // What an input method was still composing has reached the editor
         // but not the document; it is kept as it stands.
         self.forward_region(window, cx);
         let Some(mut region) = self.region.take() else {
-            return offset;
+            return;
         };
-        let mut offset = offset;
         // Cells were rewritten where they stood; now that the table is
         // left, its columns are lined up again.
         if let Some(open) = region.table.as_ref().filter(|open| open.dirty)
             && let Some(edit) = self.tidy_table(&open.table, region.range.clone(), window, cx)
         {
-            offset = shifted(offset, &edit);
+            shift_all(offsets, &edit);
             region.range.end = region.range.start + edit.replacement.len();
         }
         let discard = std::mem::take(&mut self.discard_empty);
         // An item of a list that was emptied and then given up goes with
         // its marker, which the editor did not hold to be emptied of: left
         // behind, it would be an item nobody wrote.
-        if discard && let Some(marker) = self.marker_of_emptied_item(&region, cx) {
+        if discard && let Some(marker) = self.lead_of_emptied_region(&region, cx) {
             let edit = TextEdit {
                 selection: marker.start..marker.start,
                 range: marker.clone(),
                 replacement: String::new(),
             };
-            offset = shifted(offset, &edit);
+            shift_all(offsets, &edit);
             region.range.end -= marker.len();
             self.document.update(cx, |document, cx| {
                 document.glue_history();
@@ -1110,19 +1213,16 @@ impl LiveEditor {
             None if discard => markdown::settle(&text, region.range),
             None => markdown::settle_keeping_room(&text, region.range),
         };
+        if let Some(edit) = &edit {
+            shift_all(offsets, edit);
+        }
         self.document.update(cx, |document, cx| {
-            let offset = match edit {
-                Some(edit) => {
-                    let offset = shifted(offset, &edit);
-                    // Tidying belongs to the typing it follows.
-                    document.glue_history();
-                    document.apply_edit(edit, window, cx);
-                    offset
-                }
-                None => offset,
-            };
+            if let Some(edit) = edit {
+                // Tidying belongs to the typing it follows.
+                document.glue_history();
+                document.apply_edit(edit, window, cx);
+            }
             document.seal_history(cx);
-            offset
         })
     }
 
@@ -1172,6 +1272,8 @@ impl LiveEditor {
     ) {
         self.region = None;
         self.pending_click = None;
+        // Which blocks were selected is told by where they were.
+        self.selected_blocks = None;
         // A menu belongs to the cell it was opened from.
         self.table_menu = None;
         let item_begun = std::mem::take(&mut self.item_begun);
@@ -1187,13 +1289,28 @@ impl LiveEditor {
             };
             // A table opens one cell at a time; anything else as its source.
             let table = TableRegion::open(source, &caret, &self.extensions);
-            let (editor, selection, item) = match &table {
+            let (editor, selection, item, heading, marks, opened_as) = match &table {
                 Some((open, selection)) => {
                     let header = open.cell.0 == 0;
                     let style = SourceStyle::of_cell(header, self.options);
                     let text = open.table.cell(open.cell.0, open.cell.1);
-                    let editor = self.new_region_editor(text, &style, px(0.), false, window, cx);
-                    (editor, selection.clone(), None)
+                    // The marks of the cell's inline elements are left out
+                    // too, all of them until a press has placed the caret.
+                    let by_pointer = matches!(
+                        caret,
+                        Caret::Pointer { .. }
+                            | Caret::Cell {
+                                at: CellCaret::Pointer { .. },
+                                ..
+                            }
+                    );
+                    let selected = (!by_pointer).then(|| selection.clone());
+                    let (marks, selection) = self.open_cell_marks(text, selected);
+                    let marks = Some((marks, selection.clone()));
+                    let shown = Self::text_shown(&marks, text);
+                    let editor = self.new_region_editor(shown, &style, px(0.), false, window, cx);
+                    let marks = marks.map(|(marks, _)| marks);
+                    (editor, selection, None, None, marks, fingerprint(text))
                 }
                 None => {
                     // An item of a list keeps its marker as it is drawn,
@@ -1205,29 +1322,57 @@ impl LiveEditor {
                     let of_the_page = item_begun || self.item_starts_at(range.start);
                     let item =
                         item::OpenItem::of(source, shown_as, of_the_page, self.options, window, cx);
-                    let (lead, indent) = item
-                        .as_ref()
-                        .map_or((0, px(0.)), |item| (item.lead.len(), item.indent));
+                    // A heading keeps its number signs to the document:
+                    // what is written in is what it says.
+                    let heading = match item {
+                        Some(_) => None,
+                        None => heading::OpenHeading::of(source),
+                    };
+                    let (lead, indent) = match (&item, &heading) {
+                        (Some(item), _) => (item.lead.len(), item.indent),
+                        (None, Some(heading)) => (heading.lead.len(), px(0.)),
+                        (None, None) => (0, px(0.)),
+                    };
                     let written = &source[lead..];
+                    let caret = match caret {
+                        Caret::End => Some(written.len()),
+                        Caret::Offset(offset) => {
+                            Some(offset.saturating_sub(lead).min(written.len()))
+                        }
+                        // Where the pointer is about to put it: until then
+                        // the text is as it was drawn, marks and all out
+                        // of sight, for the press to land on.
+                        Caret::Pointer { .. } => None,
+                        _ => Some(0),
+                    };
+                    // The marks of inline elements are left out of what
+                    // the editor holds, but for those the caret is at.
+                    let marks = self.open_marks(source, lead, caret.map(|caret| caret..caret));
+                    let caret = match &marks {
+                        Some((_, selection)) => selection.start,
+                        None => caret.unwrap_or(0),
+                    };
                     let style = SourceStyle::of(markdown::source_kind(source), self.options);
                     let editor = self.new_region_editor(
-                        written,
+                        Self::text_shown(&marks, written),
                         &style,
                         indent,
                         text.is_empty(),
                         window,
                         cx,
                     );
-                    let caret = match caret {
-                        Caret::End => written.len(),
-                        Caret::Offset(offset) => offset.saturating_sub(lead).min(written.len()),
-                        _ => 0,
-                    };
-                    (editor, caret..caret, item)
+                    let marks = marks.map(|(marks, _)| marks);
+                    (
+                        editor,
+                        caret..caret,
+                        item,
+                        heading,
+                        marks,
+                        fingerprint(written),
+                    )
                 }
             };
             let opened_len = editor.read(cx).text().len();
-            let opened_as = fingerprint(&editor.read(cx).value());
             let pointer = match caret {
                 Caret::Pointer {
                     position,
@@ -1245,15 +1390,30 @@ impl LiveEditor {
             };
             editor.update(cx, |editor, cx| {
                 editor.set_selected_range(selection.clone(), cx);
-                editor.focus(window, cx);
+                // A press that opened the block is made again on the
+                // editor once that is laid out, and puts the caret under
+                // the pointer. Until then the editor has no caret to
+                // draw: given the focus here, it drew one at the head of
+                // the block for the frame or two in between, and the
+                // caret was seen to start there and jump to where the
+                // press was. The press brings the focus as it lands.
+                if pointer.is_none() {
+                    editor.focus(window, cx);
+                }
             });
+            if pointer.is_some() {
+                // The keys are the view's until then.
+                self.focus_handle.focus(window, cx);
+            }
             let subscriptions = vec![
                 cx.subscribe_in(&editor, window, Self::on_region_event),
                 cx.subscribe_in(&editor, window, Self::on_region_edits),
-                // The status bar follows the caret, and the menu of slash
-                // commands what is typed.
-                cx.observe(&editor, |this, _, cx| {
+                // The status bar follows the caret, the menu of slash
+                // commands what is typed, and the marks of inline elements
+                // where the caret has come to.
+                cx.observe_in(&editor, window, |this, _, window, cx| {
                     this.track_slash(cx);
+                    this.tend_marks(window, cx);
                     cx.notify();
                 }),
             ];
@@ -1267,6 +1427,8 @@ impl LiveEditor {
                 },
                 table: table.map(|(open, _)| open),
                 item,
+                heading,
+                marks,
                 range,
                 row: 0,
                 tight: (false, false),
@@ -1279,6 +1441,7 @@ impl LiveEditor {
                 slash_typed: false,
                 _subscriptions: subscriptions,
             });
+            self.style_marks(cx);
             self.revealed_caret = None;
             // Nothing is known yet of where the new region is drawn.
             self.table_geometry.borrow_mut().remove(&REGION_ROW);
@@ -1406,7 +1569,21 @@ impl LiveEditor {
                 return;
             }
         }
+        // A number sign typed at the head of a heading is one of its
+        // signs, which the editor does not hold.
+        if self.type_into_heading_signs(window, cx) {
+            return;
+        }
         self.forward_region(window, cx);
+        // What was written may have made a heading of the block, or made
+        // of a heading something else. That is seen to once all that this
+        // key set off has been done: Return goes on to end the paragraph,
+        // and is heard from the editor that is open now.
+        // Likewise code begun in what was text, whose letters all count
+        // from then on, and the other way about.
+        if self.heading_is_out_of_step(cx) || self.marks_are_out_of_step() {
+            cx.defer_in(window, |this, window, cx| this.follow_heading(window, cx));
+        }
     }
 
     /// Writes what the region's editor holds into the document, as the
@@ -1415,11 +1592,14 @@ impl LiveEditor {
     /// Comparing the two texts, instead of replaying the editor's edits,
     /// cannot drift: whatever the editor did, afterwards the document says
     /// what the editor shows. The texts are a block long, so this is cheap.
-    fn forward_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn forward_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(region) = self.region.as_mut() else {
             return;
         };
-        let text = region.editor.read(cx).value();
+        let (text, caret) = {
+            let editor = region.editor.read(cx);
+            (editor.value(), editor.cursor())
+        };
         let old = {
             let document = self.document.read(cx).editor().read(cx).text();
             if document.len() != self.text_len || region.range.end > document.len() {
@@ -1430,12 +1610,19 @@ impl LiveEditor {
             }
             document.slice(region.range.clone()).to_string()
         };
+        // What the editor holds is without the marks of the inline elements
+        // it does not show.
+        let written = match region.marks.as_mut() {
+            Some(marks) => marks.source_of(&text, caret),
+            None => text.to_string(),
+        };
         let new = match region.table.as_mut() {
             // The editor holds one cell; the region is the whole table.
-            Some(open) => open.source_with(&old, &text),
-            // The editor holds what comes after the marker of an item.
+            Some(open) => open.source_with(&old, &written),
+            // The editor holds what comes after the marker of an item, or
+            // after the number signs of a heading.
             None => {
-                let source = format!("{}{text}", region.lead());
+                let source = format!("{}{written}", region.lead());
                 region.kind = markdown::source_kind(&source);
                 source
             }
@@ -1490,7 +1677,7 @@ impl LiveEditor {
         let Some(region) = self.region.as_ref() else {
             return;
         };
-        let cursor = region.text_start() + region.editor.read(cx).cursor();
+        let cursor = region.text_start() + region.caret(cx);
         // Judged in the document, not in the region: whether a list goes on
         // or a code block is open depends on the lines above it too.
         let text = self.document.read(cx).text(cx);
@@ -1518,11 +1705,10 @@ impl LiveEditor {
         // Of the region's source, which for an item of a list is more
         // than its editor holds.
         let (text, cursor) = {
-            let editor = region.editor.read(cx);
             let lead = region.lead();
             (
-                format!("{lead}{}", editor.value()),
-                lead.len() + editor.cursor(),
+                format!("{lead}{}", region.written(cx).0),
+                lead.len() + region.caret(cx),
             )
         };
         let mut item_begun = false;
@@ -1775,7 +1961,7 @@ impl LiveEditor {
         }
         // Only plain text is joined on. A list item would bring its marker
         // along, and code its fence.
-        let source = format!("{}{}", region.lead(), region.editor.read(cx).value());
+        let source = format!("{}{}", region.lead(), region.written(cx).0);
         let joins = region.kind != SourceKind::Verbatim
             && !region.range.is_empty()
             && !markdown::opens_with_marker(&source)
@@ -1898,12 +2084,16 @@ impl LiveEditor {
         if self.region.is_none() {
             self.append_paragraph(window, cx);
         }
+        // The command reads the source and says what to make of it: the
+        // editor is given every mark back to have it made in.
+        self.show_all_marks(window, cx);
         let Some(region) = self.region.as_ref() else {
             return;
         };
-        if region.item.is_some() {
-            // The command is given the item's source, marker and all, and
-            // what it makes of the marker is made of it in the document.
+        if !region.lead().is_empty() {
+            // The command is given the source of an item or a heading,
+            // marker or number signs and all, and what it makes of those
+            // is made of them in the document.
             let at = region.range.start;
             let Some((source, selection)) = self.region_source(cx) else {
                 return;

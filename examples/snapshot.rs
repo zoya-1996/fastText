@@ -29,9 +29,23 @@
 //! from the settings as the button there does (with `--ask`, which sets a
 //! service up); `--active` makes the window
 //! the active one, as a window in front is, which is when moving pictures
-//! move.
+//! move; `--startup-frames DIR` plays the startup animation and writes
+//! each frame of it into the folder as `0000.bmp` and on, `--fps` of them a
+//! second, until a moment after it has cleared (the frames of a video
+//! made of it); `--press TEXT` (as often as wanted) presses the mouse at
+//! the head of that text, one after another, and `--frames DIR` writes
+//! every frame the window draws meanwhile into the folder, those that
+//! differ from the frame before them: what shows for one frame between a
+//! press and the picture at rest, which no other picture of this tool has;
+//! `--restart-of DIR` with `--frames` starts as the app does when it comes
+//! back to what was open, by a copy of the settings and of the list of
+//! documents kept in DIR (the folder of the app's own, which is left
+//! alone), and writes the frames from the very first; `--drag-file` (with
+//! `--sidebar open --no-folder`) holds the mouse on the row of the document
+//! in the list of files and drags it across the window, for the picture of
+//! what the pointer carries.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use fasttext::{
     ai,
@@ -113,6 +127,11 @@ struct Options {
     ask_fails: bool,
     /// Try the model from the settings, as the button there does.
     check_ai: bool,
+    /// Shows the question of whose way stays where both sides changed,
+    /// with all of each place shown when `"all"`.
+    whose_stays: Option<String>,
+    /// Shows the field a link of Feishu's is opened from.
+    feishu_link: bool,
     /// The service chosen in the settings of the assistant, by its ID.
     ai_service: Option<String>,
     /// Select the first picture of the document in the live view, and with
@@ -131,6 +150,21 @@ struct Options {
     select_all: bool,
     /// Make the window the active one.
     active: bool,
+    /// The picture is of the first frame drawn, before the file asked for
+    /// has been read: what the window shows as it comes up.
+    first_frame: bool,
+    /// With `first_frame`: the file has been read by then.
+    read_first: bool,
+    /// Texts to press the mouse on, one after another.
+    presses: Vec<String>,
+    /// Where every frame drawn while they are pressed is written.
+    frames: Option<PathBuf>,
+    /// The folder whose settings and documents the tool starts with, as
+    /// the app starting again.
+    restart_of: Option<PathBuf>,
+    /// Whether the row of the document in the list of files is held and
+    /// dragged across the window.
+    drag_file: bool,
     /// Play the startup animation and take the picture this many
     /// milliseconds into it.
     startup: Option<u64>,
@@ -138,6 +172,10 @@ struct Options {
     /// plays, in seconds.
     startup_image: Option<PathBuf>,
     startup_seconds: Option<f32>,
+    /// Play the startup animation and write every frame of it into this
+    /// folder, so many a second.
+    startup_frames: Option<PathBuf>,
+    fps: u32,
     mode: ViewMode,
     dark: bool,
     size: (f32, f32),
@@ -181,6 +219,8 @@ fn parse_options() -> Options {
         ask: None,
         ask_fails: false,
         check_ai: false,
+        whose_stays: None,
+        feishu_link: false,
         ai_service: None,
         pick_picture: None,
         hover_link: None,
@@ -189,9 +229,17 @@ fn parse_options() -> Options {
         feishu_menu: false,
         select_all: false,
         active: false,
+        first_frame: false,
+        read_first: false,
+        presses: Vec::new(),
+        frames: None,
+        restart_of: None,
+        drag_file: false,
         startup: None,
         startup_image: None,
         startup_seconds: None,
+        startup_frames: None,
+        fps: 30,
         mode: ViewMode::Live,
         dark: false,
         size: (1280., 860.),
@@ -286,6 +334,8 @@ fn parse_options() -> Options {
             "--ask" => options.ask = Some(value()),
             "--ask-fails" => options.ask_fails = true,
             "--check-ai" => options.check_ai = true,
+            "--whose-stays" => options.whose_stays = Some(value()),
+            "--feishu-link" => options.feishu_link = true,
             "--ai-service" => options.ai_service = Some(value()),
             "--pick-picture" => options.pick_picture = Some(None),
             "--hover-link" => options.hover_link = Some(String::new()),
@@ -302,9 +352,20 @@ fn parse_options() -> Options {
             }
             "--picture-width" => options.pick_picture = Some(value().parse().ok()),
             "--active" => options.active = true,
+            "--press" => options.presses.push(value()),
+            "--frames" => options.frames = Some(value().into()),
+            "--restart-of" => options.restart_of = Some(value().into()),
+            "--drag-file" => options.drag_file = true,
+            "--first-frame" => options.first_frame = true,
+            "--first-frame-after-read" => {
+                options.first_frame = true;
+                options.read_first = true;
+            }
             "--startup" => options.startup = value().parse().ok(),
             "--startup-image" => options.startup_image = Some(value().into()),
             "--startup-seconds" => options.startup_seconds = value().parse().ok(),
+            "--startup-frames" => options.startup_frames = Some(value().into()),
+            "--fps" => options.fps = value().parse().expect("--fps takes a number"),
             "--zoom" => options.zoom = value().parse().unwrap(),
             "--toggle-theme" => options.toggle_theme = true,
             _ => positional.push(arg),
@@ -383,10 +444,20 @@ fn main() {
                 String::new()
             },
             folder: String::new(),
+            wiki: false,
         },
         ..Settings::default()
     }
     .save();
+
+    if let Some(kept) = &options.restart_of {
+        // Over what was just written: the settings the app was left with,
+        // and what was open in it.
+        for name in ["settings.json", "session.json"] {
+            std::fs::copy(kept.join(name), settings_directory.join(name))
+                .unwrap_or_else(|error| panic!("--restart-of holds {name}: {error}"));
+        }
+    }
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
@@ -394,6 +465,15 @@ fn main() {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(fasttext::init);
+    if options.restart_of.is_some() {
+        let folder = options
+            .frames
+            .clone()
+            .expect("--restart-of goes with --frames");
+        write_frames_of_a_start(&mut cx, &folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
+    }
     let mode = if options.dark {
         ThemeMode::Dark
     } else {
@@ -421,6 +501,8 @@ fn main() {
                 |window, cx| {
                     let workspace = cx.new(|cx| Workspace::new(window, cx));
                     workspace.update(cx, |workspace, cx| {
+                        // As the app does when it is started for a file.
+                        workspace.wait_for_documents(window, cx);
                         workspace.open_paths(tabs, window, cx);
                         if of_folder {
                             workspace.open_file_of_folder(source, window, cx);
@@ -437,6 +519,23 @@ fn main() {
     if options.active {
         cx.update_window(window, |_, window, _| window.activate_window())
             .expect("the window updates");
+    }
+
+    if options.first_frame {
+        if options.read_first {
+            // The file is read before anything is drawn, as a file read in
+            // no time is when the app starts.
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+        let image = cx
+            .capture_screenshot(window)
+            .expect("offscreen rendering is available");
+        image.save(&options.output).expect("the image is written");
+        _ = std::fs::remove_dir_all(settings_directory);
+        println!("{} (the first frame)", options.output.display());
+        return;
     }
 
     // Reading the file, parsing, highlighting and image decoding all finish
@@ -798,6 +897,45 @@ fn main() {
         settle(&mut cx);
     }
 
+    if let Some(shown) = options.whose_stays.clone() {
+        let conflict = |ours: &str, theirs: &str| fasttext::markdown::Conflict {
+            base: String::new(),
+            ours: ours.into(),
+            theirs: theirs.into(),
+        };
+        let conflicted = [
+            conflict(
+                "- **代理商**：入海，巨量引擎代理服务商，主要帮助**海外品牌进入抖音电商**。业务以巨量千川全域推广的代投放和账户管理为主，同时管理巨量广告的代理商账户。服务的品牌多为在香港注册的海外品牌。\n",
+                "- **代理商**：TAIDO LIMITED，巨量引擎代理服务商，主要帮助**海外品牌进入抖音电商**。业务以巨量千川全域推广的代投放和账户管理为主。\n",
+            ),
+            conflict("### 痛点后果\n", ""),
+        ];
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_whose_stays("案例-量管家", &conflicted, window, cx);
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+        if shown == "all" {
+            cx.update_window(window, |_, window, cx| {
+                window.click("pull-conflicts-all", cx)
+            })
+            .expect("the window updates");
+            settle(&mut cx);
+        }
+    }
+
+    if options.feishu_link {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ask_for_feishu_link(window, cx)
+            });
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+    }
+
     if let Some(button) = options.settings_page {
         cx.update_window(window, |_, window, cx| window.click(button, cx))
             .expect("the window updates");
@@ -825,6 +963,53 @@ fn main() {
     cx.advance_clock(Duration::from_secs(4));
     settle(&mut cx);
 
+    if options.drag_file {
+        let bounds = cx
+            .update_window(window, |_, window, cx| {
+                let id = workspace.read(cx).active_document().entity_id();
+                window
+                    .try_find(("open-document", id))
+                    .map(|row| row.bounds())
+            })
+            .expect("the window updates")
+            .expect("--drag-file needs the list of files in view");
+        let from = point(bounds.left() + px(40.), bounds.center().y);
+        let events = [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(from.x + px(14.), from.y + px(9.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(from.x + px(230.), from.y + px(70.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+        ];
+        for event in events {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .expect("the window updates");
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("the window renders");
+        }
+    }
+
+    if let Some(folder) = &options.frames {
+        write_frames_of_presses(&mut cx, window, &workspace, folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
+    }
+
     if let Some(moment) = options.startup {
         cx.update_window(window, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -838,6 +1023,12 @@ fn main() {
         cx.advance_clock(Duration::from_millis(moment));
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .expect("the window renders");
+    }
+
+    if let Some(folder) = &options.startup_frames {
+        write_startup_frames(&mut cx, window, &workspace, folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
     }
 
     if options.active {
@@ -866,5 +1057,283 @@ fn main() {
         options.output.display(),
         image.width(),
         image.height()
+    );
+}
+
+/// Plays the startup animation and writes each frame of it into `folder`,
+/// `options.fps` a second, from its first frame until 0.8 seconds after it
+/// has cleared, so that a video made of them ends on the window.
+fn write_startup_frames(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames can be made");
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.play_startup_animation(window, cx)
+        })
+    })
+    .expect("the window updates");
+    let seconds = options
+        .startup_seconds
+        .unwrap_or(Settings::default().startup_animation_seconds);
+    let count = ((seconds + 0.8) * options.fps as f32).ceil() as usize;
+    let step = Duration::from_secs_f64(1. / f64::from(options.fps));
+    for index in 0..count {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+        // Bitmaps, as writing a PNG takes long in a debug build.
+        cx.capture_screenshot(window)
+            .expect("offscreen rendering is available")
+            .save(folder.join(format!("{index:04}.bmp")))
+            .expect("the frame is written");
+        cx.advance_clock(step);
+        cx.run_until_parked();
+    }
+    println!("{count} frames in {}", folder.display());
+}
+
+/// The frames a window drew, those that differ from the one before them
+/// kept as pictures.
+struct Frames {
+    folder: PathBuf,
+    last: Option<image::RgbaImage>,
+    drawn: usize,
+    kept: usize,
+    /// What was being done when the frames now drawn were.
+    doing: String,
+}
+
+impl Frames {
+    fn take(&mut self, image: image::RgbaImage) {
+        self.drawn += 1;
+        if self.last.as_ref().map(|last| last.as_raw()) == Some(image.as_raw()) {
+            return;
+        }
+        let name = format!("{:04}-frame{:04}-{}.png", self.kept, self.drawn, self.doing);
+        image
+            .save(self.folder.join(&name))
+            .expect("the frame is written");
+        println!("{name}");
+        self.kept += 1;
+        self.last = Some(image);
+    }
+}
+
+/// Presses the mouse at the head of each text `--press` named, as a hand
+/// does: down, a few frames, up, and the frames until all is at rest.
+/// Every frame the window draws meanwhile is looked at, and written into
+/// `folder` where it differs from the frame before.
+fn write_frames_of_presses(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames is made");
+    let frames = Rc::new(RefCell::new(Frames {
+        folder: folder.to_path_buf(),
+        last: None,
+        drawn: 0,
+        kept: 0,
+        doing: "at-rest".into(),
+    }));
+    cx.update_window(window, |_, _, cx| {
+        let frames = frames.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.watch_frames(
+                move |window, _| {
+                    // The frame before this one: this one is not whole yet.
+                    if let Ok(image) = window.render_to_image() {
+                        frames.borrow_mut().take(image);
+                    }
+                },
+                cx,
+            );
+        });
+    })
+    .expect("the window updates");
+    let frame = |cx: &mut HeadlessAppContext| {
+        cx.advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+    };
+    for _ in 0..3 {
+        frame(cx);
+    }
+    for (ix, needle) in options.presses.iter().enumerate() {
+        // `TEXT@N` presses N points into the text, not at its head.
+        let (needle, into) = match needle.rsplit_once('@') {
+            Some((needle, into)) if into.parse::<f32>().is_ok() => {
+                (needle.to_string(), into.parse::<f32>().unwrap())
+            }
+            _ => (needle.clone(), 3.),
+        };
+        let needle = &needle;
+        let found = cx
+            .update_window(window, |_, window, cx| {
+                let drawn = gpui_kit::base::test_support::texts(window);
+                if let Some(text) = drawn
+                    .iter()
+                    .find(|text| text.visible() && text.text().contains(needle.as_str()))
+                {
+                    return Some(text.bounds());
+                }
+                // In the block that is open.
+                let live = workspace.read(cx).active_live().read(cx);
+                let editor = live.region_editor()?.read(cx);
+                let value = editor.value();
+                let at = value.find(needle.as_str())?;
+                let letter = value[at..].chars().next()?;
+                editor.range_to_bounds(&(at..at + letter.len_utf8()))
+            })
+            .expect("the window updates");
+        let bounds = found.unwrap_or_else(|| panic!("--press names text in view: {needle}"));
+        let position = point(
+            bounds.left() + px(into),
+            bounds.top() + (bounds.size.height / 2.).min(px(13.)),
+        );
+        // The pointer comes to it first, as it does under a hand.
+        let moves = |held: bool, to: Point<Pixels>, cx: &mut HeadlessAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: to,
+                        pressed_button: held.then_some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("the window updates");
+        };
+        frames.borrow_mut().doing = format!("press{}-comes", ix + 1);
+        for step in (0..4).rev() {
+            moves(
+                false,
+                point(
+                    position.x + px(step as f32 * 9.),
+                    position.y - px(step as f32 * 14.),
+                ),
+                cx,
+            );
+            frame(cx);
+        }
+        for (pressed, frames_after) in [(true, 5), (false, 45)] {
+            frames.borrow_mut().doing =
+                format!("press{}-{}", ix + 1, if pressed { "down" } else { "up" });
+            if !pressed {
+                // A hand is not still while it holds the button.
+                moves(true, point(position.x + px(1.), position.y + px(1.)), cx);
+            }
+            cx.update_window(window, |_, window, cx| {
+                let event = if pressed {
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    })
+                } else {
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    })
+                };
+                window.dispatch_event(event, cx);
+            })
+            .expect("the window updates");
+            for _ in 0..frames_after {
+                frame(cx);
+            }
+        }
+    }
+    // The last frame is taken when the next is drawn.
+    frames.borrow_mut().doing = "end".into();
+    frame(cx);
+    let frames = frames.borrow();
+    println!(
+        "{} frames drawn, {} of them unlike the one before, in {}",
+        frames.drawn,
+        frames.kept,
+        folder.display()
+    );
+}
+
+/// Starts a window as the app does, with nothing named to open, and
+/// writes every frame it draws from the first, where it differs from the
+/// frame before.
+fn write_frames_of_a_start(
+    cx: &mut HeadlessAppContext,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames is made");
+    let frames = Rc::new(RefCell::new(Frames {
+        folder: folder.to_path_buf(),
+        last: None,
+        drawn: 0,
+        kept: 0,
+        doing: "start".into(),
+    }));
+    let (width, height) = options.size;
+    let active = options.active;
+    let (window, _workspace) = cx
+        .update(|cx| {
+            let frames = frames.clone();
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    if active {
+                        window.activate_window();
+                    }
+                    fasttext::theme::follow_system(window, cx);
+                    let workspace = cx.new(|cx| Workspace::new(window, cx));
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.watch_frames(
+                            move |window, _| {
+                                // The frame before this one.
+                                if let Ok(image) = window.render_to_image() {
+                                    frames.borrow_mut().take(image);
+                                }
+                            },
+                            cx,
+                        );
+                        workspace.open_paths(Vec::new(), window, cx);
+                    });
+                    workspace
+                },
+            )
+        })
+        .expect("the window opens");
+    for _ in 0..100 {
+        cx.advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+    }
+    let frames = frames.borrow();
+    println!(
+        "{} frames drawn, {} of them unlike the one before, in {}",
+        frames.drawn,
+        frames.kept,
+        folder.display()
     );
 }

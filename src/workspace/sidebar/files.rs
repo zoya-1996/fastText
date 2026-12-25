@@ -2,8 +2,11 @@
 //! put away, in the order they came into the list.
 
 use super::*;
-use crate::ui::{row_close, unsaved_dot};
-use crate::workspace::Leave;
+use crate::ui::{drags_out, row_close, unsaved_dot};
+use crate::workspace::{
+    Leave,
+    chrome::{whole_name, with_gone},
+};
 
 /// What the rows of the list are grouped by, for the button the pointer
 /// brings out on each.
@@ -116,9 +119,17 @@ impl Workspace {
             if open.of_folder {
                 continue;
             }
-            let (title, is_dirty) = {
+            let (title, is_dirty, whole, is_gone, file) = {
                 let document = open.document.read(cx);
-                (document.title(), document.is_dirty())
+                let title = document.title();
+                let whole = with_gone(whole_name(&title, document.path()), document.gone());
+                // What the row can be dragged out as: its file, where it
+                // has one that is there.
+                let file = document
+                    .path()
+                    .filter(|_| !document.is_gone())
+                    .map(|path| path.to_path_buf());
+                (title, document.is_dirty(), whole, document.is_gone(), file)
             };
             let field = rename_field
                 .take_if(|(renamed, _)| renamed == &open.document)
@@ -127,8 +138,17 @@ impl Workspace {
             let document = open.document.clone();
             let (close_target, menu_target) = (document.clone(), document.clone());
             let id = document.entity_id();
-            let name =
-                field.unwrap_or_else(|| div().flex_1().truncate().child(title).into_any_element());
+            let dragged_as = title.clone();
+            let name = field.unwrap_or_else(|| {
+                div()
+                    .id(("open-document-name", id))
+                    .flex_1()
+                    .truncate()
+                    .when(is_gone, |this| this.line_through())
+                    .child(title)
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                    .into_any_element()
+            });
             let remove = row_close(("close-open-document", id), ROW, cx).on_click(cx.listener(
                 move |this, _, window, cx| {
                     // Out of the list, and its tab with it; not shown first.
@@ -145,6 +165,11 @@ impl Workspace {
                 .when(ix == self.active, |this| {
                     this.bg(cx.theme().sidebar_accent)
                         .text_color(cx.theme().sidebar_accent_foreground)
+                })
+                // Out of the window, into another application; not while
+                // its name is being written.
+                .when_some(file.filter(|_| !renaming_here), |this, file| {
+                    drags_out(this, file, false, dragged_as)
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if renaming_here {
@@ -180,10 +205,13 @@ impl Workspace {
             .iter()
             .map(|shelved| {
                 let place = shelved.place;
+                let whole = whole_name(&shelved.name, shelved.path.as_deref());
                 let name = div()
+                    .id(("shelved-document-name", place as usize))
                     .flex_1()
                     .truncate()
                     .child(shelved.name.clone())
+                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
                     .into_any_element();
                 let remove = row_close(("remove-shelved-document", place as usize), ROW, cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -203,6 +231,9 @@ impl Workspace {
                     remove,
                     cx,
                 )
+                .when_some(shelved.path.clone(), |this, file| {
+                    drags_out(this, file, false, shelved.name.clone())
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_shelved(place, window, cx);
                 }));

@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// How far apart two presses may be and still be on the same place.
+const SAME_PLACE: Pixels = px(4.);
+
 impl LiveEditor {
     pub(super) fn on_block_mouse_down(
         &mut self,
@@ -32,6 +35,11 @@ impl LiveEditor {
         };
         cx.stop_propagation();
         window.prevent_default();
+        // With the shift key, a press on another block takes the selection
+        // there, whole blocks at a time; see `selection`.
+        if event.modifiers.shift && !asks_for_menu && self.extend_selection_to(ix, window, cx) {
+            return;
+        }
         // A picture is picked up by a press, and opened as source by two;
         // see `picture`.
         let opens = event.click_count >= 2 || asks_for_menu;
@@ -212,6 +220,80 @@ impl LiveEditor {
         self.show_region(None, Caret::Start, rows_before, window, cx);
     }
 
+    /// Notes the letter a first press is on, for the second press that may
+    /// follow it; see [`Self::aim_double_press`].
+    pub(super) fn note_pressed_letter(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || event.click_count != 1 {
+            return;
+        }
+        self.pressed_letter = None;
+        let Some(region) = self
+            .region
+            .as_ref()
+            .filter(|_| self.pending_click.is_none())
+        else {
+            return;
+        };
+        let editor = region.editor.clone();
+        let Some(letter) = crate::double_press::letter_under(&editor, event.position, window, cx)
+        else {
+            return;
+        };
+        let Some(region) = self.region.as_ref() else {
+            return;
+        };
+        self.pressed_letter = Some((
+            event.position,
+            region.letter_place(letter, cx),
+            region.written(cx).0.len(),
+        ));
+    }
+
+    /// Has the second press of two on the block that is open select the
+    /// word of the letter under the pointer, which the editor by itself
+    /// does not always; see [`crate::double_press`]. Not a press on what
+    /// is drawn over the block, a menu or the card of a link, nor one
+    /// that has yet to be made on the editor of a block it opened.
+    ///
+    /// The word is that of the letter the first press was on. The marks
+    /// of what that press was in may have come out since, where the second
+    /// press was slow to come, and moved the letter out from under the
+    /// pointer: it is the word that was pressed all the same.
+    ///
+    /// Answers whether it took the press, which is then made again.
+    pub(super) fn aim_double_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_click.is_some()
+            || self.on_table_control(event.position)
+            || self.on_picture_control(event.position)
+            || self.on_slash_menu(event.position)
+            || self.on_link_card(event.position)
+        {
+            return false;
+        }
+        let Some(region) = self.region.as_ref() else {
+            return false;
+        };
+        let editor = region.editor.clone();
+        // The letter of the first press, if this press is where that was
+        // and the block says what it said.
+        let first = self.pressed_letter.filter(|(position, _, said)| {
+            let gone = event.position - *position;
+            gone.x.abs().max(gone.y.abs()) <= SAME_PLACE && region.written(cx).0.len() == *said
+        });
+        let letter = first.map(|(_, place, _)| region.shown_offset(place, cx));
+        crate::double_press::aim_at(&editor, event, letter, window, cx)
+    }
+
     /// Repeats the press that opened the region on its editor, once the
     /// editor has been laid out, so the caret lands under the pointer and a
     /// drag selects.
@@ -271,7 +353,12 @@ impl LiveEditor {
                 })?;
                 break;
             }
-            this.update(cx, |this, _| this.pending_click = None)
+            this.update(cx, |this, cx| {
+                this.pending_click = None;
+                // Drawn again: a press that never landed left the block
+                // without the focus, which it is given as it is drawn.
+                cx.notify();
+            })
         })
         .detach_and_log_err(cx);
     }

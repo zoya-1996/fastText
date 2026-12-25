@@ -471,6 +471,7 @@ mod tests {
             feishu: feishu::Config {
                 app_id: "cli_a1b2".into(),
                 folder: "https://example.feishu.cn/drive/folder/fldr1".into(),
+                wiki: true,
             },
             ..Settings::default()
         };

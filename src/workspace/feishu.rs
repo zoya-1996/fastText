@@ -124,7 +124,7 @@ pub(super) struct Feishu {
     /// The counterparts in Feishu of the documents pushed or brought back
     /// while the app ran, by document: the ones with no file have theirs
     /// nowhere else.
-    pub(super) counterparts: HashMap<EntityId, Arc<feishu::Counterpart>>,
+    pub(super) counterparts: HashMap<EntityId, Arc<super::feishu_pull::Held>>,
     /// Whether a counterpart is kept for the file at a path, as far as was
     /// looked.
     pub(super) kept_for: HashMap<PathBuf, bool>,
@@ -335,7 +335,11 @@ impl Workspace {
         );
         let mut another_app = app_id != self.feishu.config.app_id;
         if another_app || folder != self.feishu.config.folder {
-            self.feishu.config = feishu::Config { app_id, folder };
+            self.feishu.config = feishu::Config {
+                app_id,
+                folder,
+                wiki: self.feishu.config.wiki,
+            };
             Settings {
                 feishu: self.feishu.config.clone(),
                 ..Settings::load()
@@ -402,7 +406,8 @@ impl Workspace {
         };
         // The port is the shipped one unless a test waits on another.
         let redirect_uri = feishu::redirect_uri(Some(listening.port));
-        cx.open_url(&feishu::authorize_url(&app.id, &redirect_uri, &state));
+        let wiki = self.feishu.config.wiki;
+        cx.open_url(&feishu::authorize_url(&app.id, &redirect_uri, &state, wiki));
 
         let client = cx.http_client();
         let pause = pause(cx);
@@ -433,7 +438,7 @@ impl Workspace {
                 match session {
                     Ok(session) => {
                         this.keep_feishu_session(Some(&session), window, cx);
-                        this.feishu.login_trouble = about_scopes(&session);
+                        this.feishu.login_trouble = about_scopes(&session, wiki);
                         window.push_notification(Notification::success("已登录飞书。"), cx);
                     }
                     Err(trouble) => this.feishu.login_trouble = Some(trouble),
@@ -441,6 +446,26 @@ impl Workspace {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    /// Whether leave to read knowledge bases is asked for at login.
+    pub fn reads_feishu_wikis(&self) -> bool {
+        self.feishu.config.wiki
+    }
+
+    /// Says whether leave to read knowledge bases is to be asked for when
+    /// logging in. It takes logging in again to have it.
+    pub fn set_feishu_wikis(&mut self, wiki: bool, cx: &mut Context<Self>) {
+        if self.feishu.config.wiki == wiki {
+            return;
+        }
+        self.feishu.config.wiki = wiki;
+        Settings {
+            feishu: self.feishu.config.clone(),
+            ..Settings::load()
+        }
+        .save();
         cx.notify();
     }
 
@@ -460,8 +485,11 @@ impl Workspace {
 
 /// What to tell a user who is let in, but not for all that pushing needs
 /// or not for long.
-fn about_scopes(session: &Session) -> Option<String> {
-    let missing = session.missing_scopes();
+fn about_scopes(session: &Session, wiki: bool) -> Option<String> {
+    let mut missing = session.missing_scopes();
+    if wiki && !session.may_read_wikis() {
+        missing.push(feishu::WIKI_SCOPE);
+    }
     if !missing.is_empty() {
         return Some(format!(
             "已登录，但授权里少了 {}：在开发者后台的“权限管理”里开通并发布，再退出、重新登录。",
@@ -493,9 +521,9 @@ pub(super) async fn fresh_session(
     }
     let refresh_token = session.refresh_token.clone().unwrap_or_default();
     let renewed = cx
-        .background_spawn(
-            async move { feishu::renew(client, &app, &refresh_token, asked, &pause).await },
-        )
+        .background_spawn(async move {
+            feishu::renew(client, &app, &refresh_token, asked, &pause).await
+        })
         .await;
     _ = this.update_in(cx, |this, window, cx| match &renewed {
         Ok(session) => this.keep_feishu_session(Some(session), window, cx),
@@ -529,19 +557,30 @@ mod tests {
             refresh_until: Some(604_800),
             scope: feishu::SCOPES.join(" "),
         };
-        assert_eq!(about_scopes(&session), None);
+        assert_eq!(about_scopes(&session, false), None);
+        // Asked to read knowledge bases too, and not let: said.
+        assert!(
+            about_scopes(&session, true)
+                .unwrap()
+                .contains(feishu::WIKI_SCOPE)
+        );
+        let with_wiki = Session {
+            scope: feishu::scopes(true).join(" "),
+            ..session.clone()
+        };
+        assert_eq!(about_scopes(&with_wiki, true), None);
         let once = Session {
             refresh_token: None,
             refresh_until: None,
             ..session.clone()
         };
-        assert!(about_scopes(&once).unwrap().contains("两小时"));
+        assert!(about_scopes(&once, false).unwrap().contains("两小时"));
         let narrow = Session {
             scope: "docs:document:import offline_access".into(),
             ..session
         };
         assert!(
-            about_scopes(&narrow)
+            about_scopes(&narrow, false)
                 .unwrap()
                 .contains("docs:document.media:upload")
         );

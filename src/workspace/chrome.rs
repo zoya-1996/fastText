@@ -7,11 +7,12 @@ use gpui_kit::component::{
     input::RopeExt as _,
     menu::DropdownMenu as _,
     status_bar::StatusBar,
+    tooltip::Tooltip,
 };
 use gpui_kit::{assets::IconName, prelude::FluentBuilder as _, *};
 
 use super::{DEFAULT_PREVIEW_FONT_SIZE, FeishuPush, ViewMode, Workspace, rename::RenamePlace};
-use crate::actions::*;
+use crate::{actions::*, document::Gone};
 
 /// Width the title bar's fixed parts take: the window buttons, the sidebar
 /// button, the view switch, the settings button and the "edited" note.
@@ -244,6 +245,11 @@ impl Workspace {
                                                         Box::new(PullFromFeishu),
                                                         !pulls,
                                                     )
+                                                    .menu_with_icon(
+                                                        "从链接打开…",
+                                                        IconName::Link,
+                                                        Box::new(OpenFromFeishuLink),
+                                                    )
                                                     .separator()
                                                     .menu_with_icon(
                                                         "飞书设置",
@@ -309,13 +315,16 @@ impl Workspace {
                 .take_if(|(renamed, _)| renamed == &document)
                 .map(|(_, field)| field);
             let renaming_here = field.is_some();
-            let (title, is_dirty) = {
+            let (title, is_dirty, whole, is_gone) = {
                 let document = document.read(cx);
-                (document.title(), document.is_dirty())
+                let title = document.title();
+                let whole = with_gone(whole_name(&title, document.path()), document.gone());
+                (title, document.is_dirty(), whole, document.is_gone())
             };
             let is_active = ix == self.active;
             let close_target = document.clone();
             let menu_target = document.clone();
+            let document_id = document.entity_id();
 
             h_flex()
                 .id(("tab", document.entity_id()))
@@ -358,7 +367,13 @@ impl Workspace {
                 )
                 .child(match field {
                     Some(field) => field,
-                    None => div().truncate().child(title).into_any_element(),
+                    None => div()
+                        .id(("tab-name", document_id))
+                        .truncate()
+                        .when(is_gone, |this| this.line_through())
+                        .child(title)
+                        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+                        .into_any_element(),
                 })
                 .child(
                     div()
@@ -426,7 +441,7 @@ impl Workspace {
                 ViewMode::Live => self
                     .active_live()
                     .read(cx)
-                    .caret_offset(cx)
+                    .caret_shown(cx)
                     .map(|offset| editor.text().offset_to_position(offset)),
                 ViewMode::Editor | ViewMode::Split => Some(editor.cursor_position()),
             };
@@ -475,6 +490,28 @@ impl Workspace {
     }
 }
 
+/// What the pointer over a document's name is told: all of the name, which
+/// a tab or a row may cut short, and the folder its file is in.
+pub(super) fn whole_name(name: &str, file: Option<&std::path::Path>) -> SharedString {
+    match file.and_then(std::path::Path::parent) {
+        Some(folder) => format!("{name}\n{}", abbreviate_home(&folder.to_string_lossy())).into(),
+        None => name.to_string().into(),
+    }
+}
+
+/// `whole`, with what is to be known of a document whose file is not
+/// where it was, if it is not.
+pub(super) fn with_gone(whole: SharedString, gone: Option<&Gone>) -> SharedString {
+    match gone {
+        Some(Gone::Deleted) => format!("{whole}\n文件已在别处被删除，保存会重新建出它").into(),
+        Some(Gone::FolderAway) => format!(
+            "{whole}\n找不到它所在的文件夹：移动硬盘拔掉了，或者文件夹改名、移走了。文件夹回来就好了"
+        )
+        .into(),
+        _ => whole,
+    }
+}
+
 /// Shows a path under the home directory with `~`.
 pub(super) fn abbreviate_home(path: &str) -> String {
     match std::env::home_dir() {
@@ -483,5 +520,29 @@ pub(super) fn abbreviate_home(path: &str) -> String {
             _ => path.to_string(),
         },
         None => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn the_whole_name_is_told_with_the_folder_its_file_is_in() {
+        let home = std::env::home_dir().unwrap();
+        let file = home.join("Documents/mdDoc/智能纪要：王小明的视频会议 2026年12月21日.md");
+        assert_eq!(
+            whole_name("智能纪要：王小明的视频会议 2026年12月21日.md", Some(&file)).as_ref(),
+            "智能纪要：王小明的视频会议 2026年12月21日.md\n~/Documents/mdDoc"
+        );
+        assert_eq!(
+            whole_name("周报.md", Some(Path::new("/tmp/notes/周报.md"))).as_ref(),
+            "周报.md\n/tmp/notes"
+        );
+        // Never saved: only what it is called.
+        assert_eq!(whole_name("未命名1.md", None).as_ref(), "未命名1.md");
     }
 }

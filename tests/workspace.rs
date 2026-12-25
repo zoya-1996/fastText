@@ -2427,6 +2427,7 @@ fn what_can_be_done_to_a_selection_is_offered_over_it(cx: &mut TestAppContext) {
         (Box::new(HighlightPurple), "#c084fc66"),
         (Box::new(HighlightOrange), "#fb923c66"),
         (Box::new(HighlightRed), "#f8717166"),
+        (Box::new(HighlightGray), "#9ca3af66"),
     ] {
         cx.update_window(window, |_, window, cx| window.dispatch_action(command, cx))
             .unwrap();
@@ -5538,5 +5539,566 @@ fn a_key_selects_the_paragraph_the_caret_is_in(cx: &mut TestAppContext) {
             .selected_range()
     });
     let start = text_of_note.find("第一行").unwrap();
-    assert_eq!(selected, start..text_of_note.find("第二行").unwrap() + "第二行".len());
+    assert_eq!(
+        selected,
+        start..text_of_note.find("第二行").unwrap() + "第二行".len()
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_after_the_file_was_taken_from_disk_is_undone_as_it_was(cx: &mut TestAppContext) {
+    // Taken from disk, the text was put in the editor without a change of
+    // its own: what the next change replaced was then read from the text
+    // as it had been before, at places within its characters, and the app
+    // quit (2026-12-21, a pull from Feishu after the file was rewritten).
+    let scratch = Scratch::new("disk-then-change");
+    let path = scratch.file("note.md", "一二三四五六七八九十\n");
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    open(&path, &workspace, window, cx);
+    std::fs::write(&path, "ab一二三\n").unwrap();
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三\n");
+
+    // A change made the way a pull makes one, at a place that is within a
+    // character of the text before.
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let document = workspace.active_document().clone();
+            document.update(cx, |document, cx| {
+                document.take_text("ab一二三22\n", window, cx);
+            });
+        });
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三22\n");
+    dispatch(gpui_kit::component::input::Undo, window, cx);
+    assert_eq!(text(&workspace, cx), "ab一二三\n");
+}
+
+#[gpui_kit::test]
+fn a_file_deleted_or_renamed_elsewhere_is_followed_here(cx: &mut TestAppContext) {
+    // Deleted in the file manager, a file stayed open here, and a save
+    // wrote it back (2026-12-22).
+    let scratch = Scratch::new("gone");
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    let [a, b, d, c] = ["a.md", "b.md", "d.md", "c.md"].map(|name| scratch.file(name, name));
+    for path in [&a, &b, &d] {
+        open(path, &workspace, window, cx);
+    }
+    // d is in the list of files without a tab.
+    dispatch(CloseDocument, window, cx);
+    open(&c, &workspace, window, cx);
+    let listed = |cx: &mut TestAppContext| -> Vec<(String, bool)> {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .listed_files(cx)
+                .into_iter()
+                .map(|(name, open)| (name.to_string(), open))
+                .collect()
+        })
+    };
+    let named = |names: &[(&str, bool)]| -> Vec<(String, bool)> {
+        names
+            .iter()
+            .map(|(name, open)| (name.to_string(), *open))
+            .collect()
+    };
+    assert_eq!(
+        listed(cx),
+        named(&[
+            ("a.md", true),
+            ("b.md", true),
+            ("d.md", false),
+            ("c.md", true)
+        ])
+    );
+    // Looked at as the window does now and again, and given the moment a
+    // file deleted is given to come back.
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(window, cx);
+    };
+    let notes = |cx: &mut TestAppContext| {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(window, |_, window, cx| window.notifications(cx).len())
+            .unwrap()
+    };
+
+    // Taken away for a moment and put back, as a file written anew is:
+    // nothing happens.
+    std::fs::remove_file(&b).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+    })
+    .unwrap();
+    settle(window, cx);
+    std::fs::write(&b, "b.md").unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    settle(window, cx);
+    assert_eq!(cx.update(|cx| workspace.read(cx).document_count()), 3);
+
+    // Renamed in its folder, the document goes with it.
+    if cfg!(unix) {
+        std::fs::rename(&a, scratch.dir().join("a2.md")).unwrap();
+        look(cx);
+        assert_eq!(
+            listed(cx),
+            named(&[
+                ("a2.md", true),
+                ("b.md", true),
+                ("d.md", false),
+                ("c.md", true)
+            ])
+        );
+        assert_eq!(notes(cx), 0);
+    } else {
+        std::fs::remove_file(&a).unwrap();
+        look(cx);
+    }
+
+    // Deleted, with nothing unsaved: closed, and out of the list, and said.
+    std::fs::remove_file(&b).unwrap();
+    look(cx);
+    assert!(!listed(cx).iter().any(|(name, _)| name == "b.md"));
+    assert_eq!(notes(cx), 1);
+
+    // A file of the list without a tab, deleted, leaves the list.
+    std::fs::remove_file(&d).unwrap();
+    look(cx);
+    assert!(!listed(cx).iter().any(|(name, _)| name == "d.md"));
+
+    // Deleted, with changes here: the document stays, marked, and the file
+    // is not written back by itself; a save puts it back.
+    type_text("mine ", window, cx);
+    std::fs::remove_file(&c).unwrap();
+    look(cx);
+    assert!(listed(cx).contains(&("c.md".to_string(), true)));
+    let is_gone = |cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).active_document().read(cx).is_gone())
+    };
+    assert!(is_gone(cx));
+    assert!(is_dirty(&workspace, cx));
+    // Looked at again, it is not said again.
+    let said = notes(cx);
+    look(cx);
+    assert_eq!(notes(cx), said);
+    assert!(!c.exists());
+    cx.update_window(window, |_, window, cx| window.press("cmd-s", cx))
+        .unwrap();
+    settle(window, cx);
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "mine c.md");
+    assert!(!is_gone(cx));
+}
+
+#[gpui_kit::test]
+fn documents_whose_folder_is_gone_for_a_while_stay_open(cx: &mut TestAppContext) {
+    // A drive taken out, a folder renamed or moved elsewhere: the files
+    // in it are not deleted, and their documents stay, marked, until the
+    // folder is back (2026-12-22).
+    let scratch = Scratch::new("folder-away");
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    let [x, y] = ["drive/x.md", "drive/y.md"].map(|name| scratch.file(name, name));
+    open(&y, &workspace, window, cx);
+    // y is in the list of files without a tab.
+    dispatch(CloseDocument, window, cx);
+    open(&x, &workspace, window, cx);
+    let listed = |cx: &mut TestAppContext| -> Vec<(String, bool)> {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .listed_files(cx)
+                .into_iter()
+                .map(|(name, open)| (name.to_string(), open))
+                .collect()
+        })
+    };
+    let before = listed(cx);
+    assert_eq!(
+        before,
+        [("y.md".to_string(), false), ("x.md".to_string(), true)]
+    );
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_disk(window, cx));
+        })
+        .unwrap();
+        settle(window, cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(window, cx);
+    };
+    let is_gone = |cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).active_document().read(cx).is_gone())
+    };
+    let notes = |cx: &mut TestAppContext| {
+        use gpui_kit::component::WindowExt as _;
+        cx.update_window(window, |_, window, cx| window.notifications(cx).len())
+            .unwrap()
+    };
+
+    let drive = scratch.dir().join("drive");
+    let away = scratch.dir().join("drive-away");
+    std::fs::rename(&drive, &away).unwrap();
+    look(cx);
+    assert_eq!(listed(cx), before);
+    assert!(is_gone(cx));
+    assert_eq!(notes(cx), 0);
+
+    // Back: as it was.
+    std::fs::rename(&away, &drive).unwrap();
+    look(cx);
+    assert_eq!(listed(cx), before);
+    assert!(!is_gone(cx));
+}
+
+/// Two presses on a letter select the word that letter is of, in the
+/// source as in the live view. The editor by itself took the word after
+/// the place between letters nearest to the press: the right half of the
+/// last letter of a word selected what followed the word, and the last
+/// letter of a line selected nothing.
+#[gpui_kit::test]
+fn two_presses_in_the_source_select_the_word_of_the_letter_pressed(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, point,
+    };
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    type_text("## 二、背景 alpha beta", window, cx);
+    let editor = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .active_document()
+            .read(cx)
+            .editor()
+            .clone()
+    });
+    let source = "## 二、背景 alpha beta";
+    // Where a letter of the source is drawn, the first it has of `text`.
+    let drawn = |text: &str, cx: &mut TestAppContext| {
+        let start = source.find(text).expect("the text is written");
+        cx.update(|cx| {
+            editor
+                .read(cx)
+                .range_to_bounds(&(start..start + text.len()))
+        })
+        .expect("the letter is laid out")
+    };
+    let press_twice = |position: Point<Pixels>, cx: &mut TestAppContext| {
+        for click_count in [1, 2] {
+            for down in [true, false] {
+                cx.update_window(window, |_, window, cx| {
+                    let event = match down {
+                        true => PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                            first_mouse: false,
+                        }),
+                        false => PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                        }),
+                    };
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+        }
+        cx.update(|cx| editor.read(cx).selected_text().to_string())
+    };
+
+    // The right half of a letter: that letter's word, not the one after.
+    let first = drawn("二", cx);
+    let right = point(first.right() - px(2.), first.center().y);
+    assert_eq!(press_twice(right, cx), "二");
+    let left = point(first.left() + px(2.), first.center().y);
+    assert_eq!(press_twice(left, cx), "二");
+    // The last letter of a word of several, on either half.
+    let last = drawn("a ", cx);
+    let last = gpui_kit::Bounds::new(
+        last.origin,
+        gpui_kit::size(last.size.width / 2., last.size.height),
+    );
+    assert_eq!(
+        press_twice(point(last.right() - px(1.), last.center().y), cx),
+        "alpha"
+    );
+    // The last letter of the line.
+    let end = source.len();
+    let last = cx
+        .update(|cx| editor.read(cx).range_to_bounds(&(end - 1..end)))
+        .expect("the letter is laid out");
+    for x in [last.right() - px(2.), last.left() + px(2.)] {
+        assert_eq!(press_twice(point(x, last.center().y), cx), "beta");
+    }
+    assert_eq!(text(&workspace, cx), source);
+}
+
+/// A window starts on an empty document, and what was open last time was
+/// read only after its first frame: for the frames that took, the empty
+/// document showed, its line open to be written in, and then the documents
+/// that came back took its place. The page flashed at every start.
+#[gpui_kit::test]
+fn what_comes_back_is_not_preceded_by_an_empty_document(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("restart-cover");
+    let file = scratch.file("note.md", "# 标题\n\n正文\n");
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    open(&file, &workspace, window, cx);
+    cx.update_window(window, |_, _, cx| {
+        workspace.update(cx, |workspace, cx| workspace.remember_session(cx));
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(1500));
+    cx.run_until_parked();
+
+    // A window as the app starting, drawn once and no more.
+    let start = |cx: &mut TestAppContext| {
+        let (window, workspace) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| fasttext::workspace::Workspace::new(window, cx))
+            })
+            .expect("the window opens")
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        (window, workspace)
+    };
+    let waits = |workspace: &gpui_kit::Entity<fasttext::workspace::Workspace>,
+                 cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).shows_nothing_yet())
+    };
+    let showing = |workspace: &gpui_kit::Entity<fasttext::workspace::Workspace>,
+                   cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let document = workspace.read(cx).active_document().read(cx);
+            document
+                .path()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+    };
+
+    // In its first frame the window has what was open; or, its file not
+    // read by then, it shows nothing. Never the empty document it started
+    // on. (How long the file may take is counted otherwise here than by a
+    // clock, and either may be.)
+    let (again_window, again) = start(cx);
+    let back = showing(&again, cx).as_deref() == Some("note.md");
+    assert!(
+        back || (waits(&again, cx) && has("startup-cover", again_window, cx)),
+        "the window shows {:?}, and waits: {}",
+        showing(&again, cx),
+        waits(&again, cx)
+    );
+    assert_eq!(back, !waits(&again, cx));
+    // Back, with nothing over it.
+    settle(again_window, cx);
+    assert!(!waits(&again, cx));
+    assert!(!has("startup-cover", again_window, cx));
+    assert_eq!(showing(&again, cx).as_deref(), Some("note.md"));
+
+    // A window that waits shows nothing, and not for long: a file that is
+    // slow to come is no reason for a window that shows nothing.
+    cx.update_window(again_window, |_, window, cx| {
+        again.update(cx, |workspace, cx| workspace.wait_for_documents(window, cx));
+    })
+    .unwrap();
+    cx.update_window(again_window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(has("startup-cover", again_window, cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(again_window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(!waits(&again, cx));
+    assert!(!has("startup-cover", again_window, cx));
+
+    // With nothing to bring back there is nothing to wait for: the empty
+    // document is there to be written in from the first frame.
+    cx.update_window(again_window, |_, _, cx| {
+        again.update(cx, |workspace, cx| {
+            workspace.set_restore_documents(false, cx);
+        });
+    })
+    .unwrap();
+    let (fresh_window, fresh) = start(cx);
+    assert!(!waits(&fresh, cx));
+    assert!(!has("startup-cover", fresh_window, cx));
+}
+
+/// The page is set in the middle of its pane, and how wide the pane is was
+/// known only once it had been laid out: the first frame set the text by a
+/// width of nothing, from edge to edge, and the second in its column. The
+/// window says beforehand how wide the pane is going to be, and is right.
+#[gpui_kit::test]
+fn the_page_is_set_by_the_width_its_pane_will_have(cx: &mut TestAppContext) {
+    use fasttext::workspace::Workspace;
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    let window_width = cx
+        .update_window(window, |_, window, _| window.viewport_size().width)
+        .unwrap();
+    let measured = |cx: &mut TestAppContext| cx.update(|cx| workspace.read(cx).page_pane_width());
+    // Beside the sidebar.
+    assert!(cx.update(|cx| workspace.read(cx).sidebar_tab().is_some()));
+    assert_eq!(measured(cx), Workspace::pane_width(window_width, true));
+    assert!(measured(cx) < window_width);
+    // And with the sidebar put away.
+    dispatch(ToggleSidebar, window, cx);
+    assert!(!cx.update(|cx| workspace.read(cx).sidebar_tab().is_some()));
+    assert_eq!(measured(cx), Workspace::pane_width(window_width, false));
+    assert_eq!(measured(cx), window_width);
+}
+
+/// A row of the list of files is dragged as its file: by a slip with its
+/// name inside the window, and out of the window as the file itself, for
+/// another application to take (the user asked to drag one into another
+/// editor). A press that does not move is the row's own as before, and a
+/// document that was never saved has no file to give.
+#[gpui_kit::test]
+fn a_row_of_the_files_is_dragged_as_its_file(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        px,
+    };
+
+    let scratch = Scratch::new("drag-out");
+    let (window, workspace) = open_workspace(cx);
+    for note in ["甲.md", "乙.md"] {
+        let path = scratch.file(note, note);
+        open(&path, &workspace, window, cx);
+    }
+    dispatch(fasttext::actions::NewDocument, window, cx);
+    click("sidebar-open-documents", window, cx);
+    // The one never saved shows, and is told by no name here.
+    assert_eq!(open_names(&workspace, cx).1, "");
+
+    let row = |name: &str, cx: &mut TestAppContext| {
+        let id = match name {
+            "" => cx.update(|cx| {
+                let workspace = workspace.read(cx);
+                let mut documents = workspace.open_documents();
+                let unsaved = documents.find(|document| document.read(cx).path().is_none());
+                unsaved.expect("a document never saved").entity_id()
+            }),
+            name => document_id(name, &workspace, cx),
+        };
+        cx.update_window(window, |_, window, _| {
+            window.find(("open-document", id)).bounds()
+        })
+        .unwrap()
+    };
+    let mouse = |event: PlatformInput, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let down = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        )
+    };
+    let held_to = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        )
+    };
+    let up = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        )
+    };
+    // The slips drawn by the pointer: the name, drawn elsewhere than in
+    // its row.
+    let slips = |name: &str, cx: &mut TestAppContext| {
+        let in_row = row(name, cx);
+        cx.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.text() == name && !in_row.contains(&text.bounds().origin))
+                .map(|text| text.bounds())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+
+    // Held and moved: the row's file is in hand, a slip with its name by
+    // the pointer, and the document that was showing shows still.
+    let from = row("甲.md", cx).center();
+    let over_the_page = point(from.x + px(300.), from.y + px(120.));
+    down(from, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    held_to(point(from.x + px(12.), from.y + px(8.)), cx);
+    held_to(over_the_page, cx);
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    let slip = slips("甲.md", cx);
+    assert_eq!(slip.len(), 1, "{slip:?}");
+    let reach = slip[0].origin - over_the_page;
+    assert!(
+        reach.x.abs() < px(80.) && reach.y.abs() < px(40.),
+        "the slip is at {:?}, the pointer at {over_the_page:?}",
+        slip[0]
+    );
+    // Out of the window, where the system takes it, and let go.
+    let outside = point(px(-40.), from.y);
+    held_to(outside, cx);
+    up(outside, cx);
+    settle(window, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    assert!(slips("甲.md", cx).is_empty());
+    // Nothing was pressed: the document showing is the one that was, and
+    // every file is where it was.
+    assert_eq!(open_names(&workspace, cx).1, "");
+    assert_eq!(open_names(&workspace, cx).0, ["甲.md", "乙.md", ""]);
+
+    // A press that does not move is the row's own: it shows its document.
+    let from = row("乙.md", cx).center();
+    down(from, cx);
+    up(from, cx);
+    settle(window, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    assert_eq!(open_names(&workspace, cx).1, "乙.md");
+
+    // A document that was never saved has no file to be dragged as.
+    let from = row("", cx).center();
+    down(from, cx);
+    held_to(point(from.x + px(12.), from.y + px(8.)), cx);
+    held_to(point(from.x + px(300.), from.y + px(120.)), cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    up(point(from.x + px(300.), from.y + px(120.)), cx);
+    settle(window, cx);
 }

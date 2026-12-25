@@ -220,6 +220,7 @@ impl LiveEditor {
                         ))
                         .child(self.selected_wash(
                             self.render_table_block(id, cells, window, cx),
+                            ix,
                             cx,
                         ))
                         .child(self.row_canvas(id, false, cx))
@@ -265,19 +266,19 @@ impl LiveEditor {
                             this.on_block_mouse_down(id, event, window, cx)
                         },
                     ))
-                    .child(self.selected_wash(content, cx))
+                    .child(self.selected_wash(content, ix, cx))
                     .into_any_element()
             }
         }
     }
 
-    /// `content`, washed over with the color of selected text while all of
-    /// the document is selected: over it, not behind it, for what is drawn
+    /// `content`, the block at `ix`, washed over with the color of selected
+    /// text while it is selected: over it, not behind it, for what is drawn
     /// on a ground of its own (code, a table, a picture) shows as selected
     /// too. The color lets what is under it through, and the wash takes no
     /// room: nothing moves.
-    fn selected_wash(&self, content: impl IntoElement, cx: &App) -> AnyElement {
-        if !self.all_selected {
+    fn selected_wash(&self, content: impl IntoElement, ix: usize, cx: &App) -> AnyElement {
+        if !self.is_block_selected(ix) {
             return content.into_any_element();
         }
         div()
@@ -367,6 +368,9 @@ impl LiveEditor {
         // As above the block it took the place of, so that nothing moves.
         let space_above = self.space_above(region.range.start);
         let style = SourceStyle::of_region(region, self.options);
+        // The number signs of a heading, shown while the caret is where
+        // they are reached from.
+        let heading_mark = self.heading_mark(cx);
         let state = region.editor.read(cx);
         let line_height = state
             .line_height()
@@ -455,8 +459,22 @@ impl LiveEditor {
                         ),
                 })
                 .children(wash)
-                // Over everything the panel is made of.
-                .child(self.render_star(block, line_height, cx))
+                // Over everything the panel is made of. The signs of a
+                // heading stand where the star does, and the star gives
+                // way to them: laid out still, so that it does not twinkle
+                // anew each time it is back.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .when(heading_mark.is_some(), |star| star.invisible())
+                        .child(self.render_star(block, line_height, cx)),
+                )
+        });
+        let heading_mark = heading_mark.map(|level| {
+            let top = space_above + style.padding.0;
+            self.render_heading_mark(level, &style, top, line_height, window, cx)
         });
 
         // The editor reaches into the page margin by its own padding and
@@ -484,6 +502,7 @@ impl LiveEditor {
                 this.on_region_mouse_down(event, window, cx);
             }))
             .children(panel)
+            .children(heading_mark)
             .child(text)
             // Runs each frame the row is drawn, to keep the caret in view.
             .child(
@@ -537,7 +556,12 @@ impl Render for LiveEditor {
             }))
             // With all of the document selected, delete takes it all away;
             // any other key lets go of it, and then does what it does.
+            // Blocks selected whole are much the same; see `selection`.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.on_key_with_blocks_selected(&event.keystroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this.all_selected {
                     return;
                 }
@@ -582,10 +606,50 @@ impl Render for LiveEditor {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_pointer_move_for_links))
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            .on_mouse_move(cx.listener(Self::on_pointer_move_for_blocks))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                // A press that ended where this view did not see it
+                // end, outside of the window say.
+                if this.pointer_held && event.pressed_button.is_none() {
+                    this.press_is_over(window, cx);
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // A press twice on the right half of a letter is made
+                // again on its left half, and is dealt with then.
+                if this.aim_double_press(event, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                this.note_pressed_letter(event, window, cx);
+                if this.pending_click.is_none() {
+                    // Where the caret is as the press is made, whatever
+                    // the press is on: what the status bar tells until
+                    // the caret is where the press puts it.
+                    this.caret_before_press = this.caret_offset(cx);
+                }
                 this.pressed_at = Some(Instant::now());
-                // A press anywhere lets go of all of the document first.
-                this.let_go_of_all(cx);
+                if event.button == MouseButton::Left {
+                    this.pointer_held = true;
+                    this.press_settling = false;
+                    this.press_settles = None;
+                }
+                // A press anywhere lets go of what is selected first, but
+                // for one with the shift key, which takes it further.
+                if !(event.modifiers.shift && this.selected_blocks.is_some()) {
+                    this.let_go_of_all(cx);
+                }
+                // A plain press on the text may become a drag that selects
+                // past the block it began in.
+                this.dragging = event.button == MouseButton::Left
+                    && !event.modifiers.modified()
+                    && event.click_count == 1
+                    && !this.on_table_control(event.position)
+                    && !this.on_picture_control(event.position)
+                    && !this.on_slash_menu(event.position)
+                    && !this.on_link_card(event.position);
+                this.dragged_from = event.position;
                 // The card of a link under the pointer goes, unless it is
                 // what is pressed.
                 if !this.on_link_card(event.position) {
@@ -602,9 +666,15 @@ impl Render for LiveEditor {
                     this.close_slash_menu(cx);
                 }
             }))
-            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, _| {
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                this.dragging = false;
                 if let Some(click) = this.pending_click.as_mut() {
                     click.released = true;
+                }
+                if event.button == MouseButton::Left && this.pointer_held {
+                    // The press is over. What it brings out waits until
+                    // it has settled, see `press_is_over`.
+                    this.press_is_over(window, cx);
                 }
             }))
             .child(
@@ -648,6 +718,7 @@ impl LiveEditor {
             self.reset(window, cx);
         }
         if let Some(region) = &self.region
+            && self.pending_click.is_none()
             && self.focus_handle.is_focused(window)
         {
             // The view itself was given the focus, by a press on a part of
@@ -705,6 +776,13 @@ impl LiveEditor {
             if this.all_selected {
                 cx.stop_propagation();
                 this.copy_all(cx);
+            } else if this.selected_blocks.is_some() {
+                cx.stop_propagation();
+                this.copy_selected_blocks(cx);
+            } else if this.copy_written(cx) {
+                // Text selected in the block that is open: its source,
+                // which is more than the editor shows of it.
+                cx.stop_propagation();
             }
         }))
         .capture_action(cx.listener(|this, _: &Cut, window, cx| {
@@ -712,6 +790,25 @@ impl LiveEditor {
                 cx.stop_propagation();
                 this.copy_all(cx);
                 this.delete_all(window, cx);
+            } else if this.selected_blocks.is_some() {
+                cx.stop_propagation();
+                this.copy_selected_blocks(cx);
+                this.delete_selected_blocks(window, cx);
+            } else if this.copy_written(cx) {
+                cx.stop_propagation();
+                this.delete_selected(window, cx);
+            }
+        }))
+        // The shift key with an arrow at the edge of the open block
+        // selects on into the next block, whole.
+        .capture_action(cx.listener(|this, _: &SelectUp, window, cx| {
+            if this.select_past_edge(false, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &SelectDown, window, cx| {
+            if this.select_past_edge(true, window, cx) {
+                cx.stop_propagation();
             }
         }))
         .capture_action(cx.listener(|this, _: &Undo, window, cx| {
@@ -767,10 +864,11 @@ impl LiveEditor {
             // A cell has nothing before it to join; in an empty table, an
             // empty cell is for the table, which goes.
             // An item of a list gives up its marker before it is joined
-            // onto anything.
+            // onto anything, and a heading its number signs.
             if this.caret_at_end(false, cx)
                 && (this.in_table()
                     || this.unmark_item(window, cx)
+                    || this.unmark_heading(window, cx)
                     || this.merge_with_previous(window, cx))
             {
                 cx.stop_propagation();

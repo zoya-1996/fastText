@@ -65,6 +65,7 @@ actions!(
         HighlightPurple,
         HighlightOrange,
         HighlightRed,
+        HighlightGray,
         ClearHighlight,
         InlineCode,
         InsertLink,
@@ -104,6 +105,7 @@ actions!(
         // Feishu
         PushToFeishu,
         PullFromFeishu,
+        OpenFromFeishuLink,
         OpenFeishuSettings,
         // Editing
         SelectParagraph,
@@ -305,6 +307,7 @@ pub const COMMANDS: &[Command] = &[
     command!("previous-document", "上一个标签页", "文件", "ctrl-shift-tab", WORKSPACE, PreviousDocument),
     command!("push-to-feishu", "推送到飞书", "文件", "", WORKSPACE, PushToFeishu),
     command!("pull-from-feishu", "从飞书拉回改动", "文件", "", WORKSPACE, PullFromFeishu),
+    command!("open-from-feishu-link", "从飞书链接打开…", "文件", "", WORKSPACE, OpenFromFeishuLink),
     command!("settings", "设置", "文件", secondary!(","), WORKSPACE, ToggleSettings),
     command!("select-paragraph", "选中这一段", "编辑", secondary!("l"), WORKSPACE, SelectParagraph),
     command!("live", "即时渲染", "视图", secondary!("alt-1"), WORKSPACE, ShowLive),
@@ -492,13 +495,16 @@ pub fn bind_keys(cx: &mut App) {
 /// `workspace::HIGHLIGHTS`, each behind a dot of its color. The system tints
 /// the picture of a menu item to the color of its text, so a picture cannot
 /// show a color; a character that is a colored dot can.
-pub const HIGHLIGHT_NAMES: [&str; 6] = [
+pub const HIGHLIGHT_NAMES: [&str; 7] = [
     "🟡  黄色",
     "🟢  绿色",
     "🔵  蓝色",
     "🟣  紫色",
     "🟠  橙色",
     "🔴  红色",
+    // No dot is gray; the black one is the nearest, and the white one is
+    // what taking a highlight away has.
+    "⚫  灰色",
 ];
 
 /// What a menu calls taking a highlight away, in line with the colors.
@@ -631,7 +637,7 @@ pub fn editor_context_menu(
             )
             .separator()
             .menu_with_icon("链接", IconName::Link, Box::new(InsertLink));
-        let [yellow, green, blue, purple, orange, red] = HIGHLIGHT_NAMES;
+        let [yellow, green, blue, purple, orange, red, gray] = HIGHLIGHT_NAMES;
         let highlight = NativeMenu::new()
             .menu(yellow, Box::new(Highlight))
             .menu(green, Box::new(HighlightGreen))
@@ -639,6 +645,7 @@ pub fn editor_context_menu(
             .menu(purple, Box::new(HighlightPurple))
             .menu(orange, Box::new(HighlightOrange))
             .menu(red, Box::new(HighlightRed))
+            .menu(gray, Box::new(HighlightGray))
             .separator()
             .menu(with_room(CLEAR_HIGHLIGHT_NAME, 4), Box::new(ClearHighlight));
         let assistant = NativeMenu::new()

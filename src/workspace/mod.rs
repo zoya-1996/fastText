@@ -7,6 +7,7 @@ mod commands;
 mod disk;
 mod documents;
 mod feishu;
+mod feishu_open;
 mod feishu_pull;
 mod feishu_push;
 mod find;
@@ -82,6 +83,11 @@ pub use search::{FileMatches, SearchResults};
 /// command asked for in the live view.
 const FIND_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// What looks at every frame of a window, see `Workspace::watch_frames`.
+type FrameWatch = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// How wide the sidebar is until it is dragged.
+const SIDEBAR_WIDTH: Pixels = px(240.);
 const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.;
 const DEFAULT_PREVIEW_FONT_SIZE: f32 = 16.;
 /// How strongly a wallpaper may show: never so faintly that it seems to be
@@ -94,13 +100,14 @@ pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 11.0..=28.0;
 /// The colors text can be highlighted in, each with what it is called and
 /// how it is written into the document. They are let through to the text's
 /// own color, which is then readable over them in either theme.
-pub(crate) const HIGHLIGHTS: [(&str, &str, u32, &str); 6] = [
+pub(crate) const HIGHLIGHTS: [(&str, &str, u32, &str); 7] = [
     ("黄", "#facc1566", 0xfacc15, "selection-highlight-yellow"),
     ("绿", "#4ade8066", 0x4ade80, "selection-highlight-green"),
     ("蓝", "#60a5fa66", 0x60a5fa, "selection-highlight-blue"),
     ("紫", "#c084fc66", 0xc084fc, "selection-highlight-purple"),
     ("橙", "#fb923c66", 0xfb923c, "selection-highlight-orange"),
     ("红", "#f8717166", 0xf87171, "selection-highlight-red"),
+    ("灰", "#9ca3af66", 0x9ca3af, "selection-highlight-gray"),
 ];
 
 /// How long nothing has to be changed before changed documents are saved by
@@ -201,6 +208,10 @@ pub struct Workspace {
     /// The documents the user is being asked about, whose file something
     /// else wrote; see [`disk`].
     asking_about_disk: HashSet<EntityId>,
+    /// The documents, and the files of the list without a tab (by their
+    /// places), whose files are being looked for where they went.
+    looking_where_gone: HashSet<EntityId>,
+    shelved_looked_for: HashSet<u64>,
     /// Looks at the files of the open documents, now and again and when
     /// the window comes to the front.
     _disk_poll: Task<()>,
@@ -251,6 +262,16 @@ pub struct Workspace {
     /// The startup animation, while it plays.
     splash: Option<Entity<Splash>>,
     _splash: Option<Subscription>,
+    /// Set while the documents the app starts with are being read: what
+    /// was open when it was last used, or the files it was started for.
+    /// Until they are here the window shows nothing, see `session`.
+    coming_back: bool,
+    /// Set while the window, which is starting, shows nothing but its own
+    /// ground: see `veil`.
+    veiled: bool,
+    /// Called as every frame of the window is painted, where a test asked
+    /// to look at each: see `watch_frames`.
+    frame_watch: Option<FrameWatch>,
     /// Set once the user agreed to lose or save their changes, so the window
     /// closes without asking again.
     closing: bool,
@@ -307,6 +328,9 @@ impl Workspace {
         let _activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check_disk(window, cx);
+                // Coming back from the file manager, files may have come
+                // and gone there.
+                this.sidebar.refresh(cx);
             }
         });
         let _disk_poll = cx.spawn_in(window, async move |this, cx| {
@@ -355,6 +379,8 @@ impl Workspace {
             line_endings: settings.line_endings,
             reload_changed_files: settings.reload_changed_files,
             asking_about_disk: HashSet::default(),
+            looking_where_gone: HashSet::default(),
+            shelved_looked_for: HashSet::default(),
             _disk_poll,
             _activation,
             remote_images: settings.remote_images,
@@ -383,6 +409,9 @@ impl Workspace {
             startup_image: settings.startup_animation_image.map(Arc::from),
             splash: None,
             _splash: None,
+            coming_back: false,
+            veiled: false,
+            frame_watch: None,
             closing: false,
             settling: false,
             renaming: None,
@@ -410,6 +439,11 @@ impl Workspace {
             // Brought back as it was left, not as a folder opened now is.
             this.sidebar.tab = settings.sidebar_tab;
         }
+        // How wide the pane of the page is going to be, which is known
+        // only once it is laid out: the page is set in the middle of it,
+        // and set by a width of nothing its first frame ran from edge to
+        // edge and the second stood in its column.
+        this.preview_width = Self::pane_width(window.viewport_size().width, this.sidebar.visible);
         this.restore_session(window, cx);
         if this.body_font != BodyFont::Default {
             this.apply_body_font(cx);
@@ -785,6 +819,38 @@ impl Workspace {
 
     pub fn view_mode(&self) -> ViewMode {
         self.view_mode
+    }
+
+    /// Has `look` called as each frame of the window is painted, once
+    /// all of the window but what is drawn over it has been.
+    ///
+    /// For tests. What flashes does so for one frame, between the frame
+    /// before a press and the one a test sees once everything has come to
+    /// rest: the window is drawn whenever something changed, not only
+    /// when a test asks for a frame, and what those frames held is not to
+    /// be had afterwards. A test that looks at every frame can say that
+    /// nothing was out of place in any of them.
+    pub fn watch_frames(
+        &mut self,
+        look: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.frame_watch = Some(Rc::new(look));
+        cx.notify();
+    }
+
+    /// How wide the pane of the page is in a window `window_width` wide,
+    /// before either side of it has been dragged: all of it but the
+    /// sidebar, where that shows. What the page is set by until its pane
+    /// has been laid out and measured.
+    pub fn pane_width(window_width: Pixels, sidebar_shows: bool) -> Pixels {
+        let sidebar = if sidebar_shows { SIDEBAR_WIDTH } else { px(0.) };
+        (window_width - sidebar).max(px(0.))
+    }
+
+    /// How wide the pane of the page is, as it was last measured.
+    pub fn page_pane_width(&self) -> Pixels {
+        self.preview_width
     }
 
     fn preview_options(&self) -> PreviewOptions {

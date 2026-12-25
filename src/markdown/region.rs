@@ -26,8 +26,11 @@ pub fn source_kind(text: &str) -> SourceKind {
     {
         return SourceKind::Heading(hashes as u8);
     }
+    // A line that opens with a tag is raw HTML only where the parser
+    // takes it for that: `<mark>重点</mark> 之后的话` is a paragraph.
     let verbatim = Fence::open(first).is_some()
-        || first.starts_with(['|', '<'])
+        || first.starts_with('|')
+        || (first.starts_with('<') && super::blank::begins_raw_html(first))
         || first.starts_with("$$")
         || first.starts_with("    ")
         || first.starts_with('\t')
@@ -37,6 +40,36 @@ pub fn source_kind(text: &str) -> SourceKind {
     } else {
         SourceKind::Prose
     }
+}
+
+/// What a heading written with number signs opens with: the signs and the
+/// space after them. It says of what level the heading is and is no part of
+/// what the heading says, so a renderer shows none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadingLead {
+    /// How many bytes of the source it is, the space after the signs
+    /// included: all of it, however much was left there.
+    pub len: usize,
+    /// From 1 to 6.
+    pub level: u8,
+}
+
+/// Reads what `source`, the source of a block, opens with as a heading.
+/// `None` for anything [`source_kind`] does not take for one, and for a
+/// source that begins with a line break, where the signs are not where the
+/// source starts.
+pub fn heading_lead(source: &str) -> Option<HeadingLead> {
+    let SourceKind::Heading(level) = source_kind(source) else {
+        return None;
+    };
+    let line = source.lines().next().unwrap_or_default();
+    let signs = usize::from(level);
+    let after = line.get(signs..).filter(|_| line.starts_with('#'))?;
+    let said = after.trim_start_matches([' ', '\t']);
+    Some(HeadingLead {
+        len: signs + after.len() - said.len(),
+        level,
+    })
 }
 
 /// How many blank lines stand above the block that starts at `start`
@@ -334,6 +367,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_heading_opens_with_its_signs_and_the_space_after_them() {
+        let lead = |source: &str| heading_lead(source).map(|lead| (lead.len, lead.level));
+        assert_eq!(lead("# 标题"), Some((2, 1)));
+        assert_eq!(lead("### Title\n"), Some((4, 3)));
+        assert_eq!(lead("###### 六"), Some((7, 6)));
+        // However much space was left after the signs is none of the text.
+        assert_eq!(lead("##   标题"), Some((5, 2)));
+        assert_eq!(lead("##\t标题"), Some((3, 2)));
+        // A heading that says nothing yet.
+        assert_eq!(lead("## "), Some((3, 2)));
+        assert_eq!(lead("##  "), Some((4, 2)));
+        // Signs that close the heading are after its text, and stay there.
+        assert_eq!(lead("## 标题 ##"), Some((3, 2)));
+        // What is no heading: signs with no space after them, too many of
+        // them, a line under the heading, and anything else.
+        assert_eq!(lead("#标题"), None);
+        assert_eq!(lead("##"), None);
+        assert_eq!(lead("####### 七"), None);
+        assert_eq!(lead("# 标题\n下一行"), None);
+        assert_eq!(lead("正文 # 不是标题"), None);
+        assert_eq!(lead("- # 列表里的"), None);
+        assert_eq!(lead(""), None);
+        // The signs are where the source starts, or the lead is not what
+        // the source opens with.
+        assert_eq!(lead("\n# 标题"), None);
+        // Whatever is a lead is the start of a heading of that level.
+        for source in ["# 一", "####  四", "###### "] {
+            let found = heading_lead(source).unwrap();
+            assert_eq!(source_kind(source), SourceKind::Heading(found.level));
+            assert!(source[..found.len].trim_end().bytes().all(|b| b == b'#'));
+        }
+    }
+
+    #[test]
     fn an_item_begun_under_another_is_where_the_stretch_starts_from_then_on() {
         // The caret is after the marker Enter wrote.
         assert_eq!(item_begun_at("- 一\n- ", 8), Some(6));
@@ -515,6 +582,23 @@ mod tests {
         assert_eq!(source_kind("| a | b |\n| - | - |"), SourceKind::Verbatim);
         assert_eq!(source_kind("$$\nx\n$$"), SourceKind::Verbatim);
         assert_eq!(source_kind("<details>"), SourceKind::Verbatim);
+        assert_eq!(
+            source_kind("<div align=\"center\">居中</div>"),
+            SourceKind::Verbatim
+        );
+        assert_eq!(source_kind("<!-- 注释 -->"), SourceKind::Verbatim);
+        assert_eq!(source_kind("<br>"), SourceKind::Verbatim);
+        // A line that goes on after a tag is text with the tag in it: a
+        // highlight at the head of a paragraph, say.
+        assert_eq!(
+            source_kind("<mark style=\"background-color: #fff3a3\">重点</mark>之后的话"),
+            SourceKind::Prose
+        );
+        assert_eq!(source_kind("<u>下划线</u>开头的一段"), SourceKind::Prose);
+        assert_eq!(
+            source_kind("<https://example.com> 是网址"),
+            SourceKind::Prose
+        );
         assert_eq!(source_kind("---\ntitle: x\n---"), SourceKind::Verbatim);
         assert_eq!(source_kind("---"), SourceKind::Prose);
     }

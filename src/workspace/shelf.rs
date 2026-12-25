@@ -157,7 +157,7 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    fn drop_shelved(&mut self, place: u64, cx: &mut Context<Self>) {
+    pub(super) fn drop_shelved(&mut self, place: u64, cx: &mut Context<Self>) {
         self.shelf.retain(|shelved| shelved.place != place);
         self.remember_session_soon(cx);
         cx.notify();

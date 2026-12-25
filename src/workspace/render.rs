@@ -44,7 +44,7 @@ impl Render for Workspace {
             .child(
                 resizable_panel()
                     .visible(self.sidebar.visible)
-                    .size(px(240.))
+                    .size(SIDEBAR_WIDTH)
                     .size_range(px(210.)..px(420.))
                     .child(self.render_sidebar(window, cx)),
             )
@@ -132,8 +132,17 @@ impl Render for Workspace {
             )
             .child(self.render_status_bar(window, cx))
             .children(self.render_selection_bar(window, cx))
+            // Over all of it while the documents the window starts with
+            // are on their way, and under the startup animation.
+            .children(self.render_wait(cx))
             // Last, so that it lies over everything else.
             .children(self.render_splash())
+            // Last, so that the frame has been painted when it looks.
+            .children(self.frame_watch.clone().map(|look| {
+                canvas(|_, _, _| (), move |_, _, window, cx| look(window, cx))
+                    .absolute()
+                    .size_0()
+            }))
     }
 }
 
@@ -156,16 +165,33 @@ impl Workspace {
                 }
             }))
             .child(
-                Editor::new(&state)
+                div()
                     .size_full()
-                    .context_menu(editor_context_menu(&state))
-                    // Over a wallpaper the pane is the editor's ground.
-                    .appearance(self.editing_image.is_none())
-                    .bordered(false)
-                    .px_4()
-                    .py_2()
-                    .text_size(px(self.editor_font_size))
-                    .line_height(relative(1.7)),
+                    // Two presses on a letter select the word it is of,
+                    // which the editor by itself does not always; see
+                    // `double_press`. The bar of the search lies over
+                    // this and keeps its own presses.
+                    .capture_any_mouse_down({
+                        let editor = state.clone();
+                        move |event: &MouseDownEvent, window, cx| {
+                            if crate::double_press::aim(&editor, event, window, cx) {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                        }
+                    })
+                    .child(
+                        Editor::new(&state)
+                            .size_full()
+                            .context_menu(editor_context_menu(&state))
+                            // Over a wallpaper the pane is the editor's ground.
+                            .appearance(self.editing_image.is_none())
+                            .bordered(false)
+                            .px_4()
+                            .py_2()
+                            .text_size(px(self.editor_font_size))
+                            .line_height(relative(1.7)),
+                    ),
             )
             // Over the text, which is drawn first.
             .children(self.render_find(cx))
@@ -273,6 +299,9 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &SelectParagraph, window, cx| {
                 this.select_paragraph(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenFromFeishuLink, window, cx| {
+                this.ask_for_feishu_link(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &PullFromFeishu, window, cx| {
                     this.pull_from_feishu(window, cx)
@@ -372,6 +401,9 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &HighlightRed, window, cx| {
                 this.highlight(Some(HIGHLIGHTS[5].1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HighlightGray, window, cx| {
+                this.highlight(Some(HIGHLIGHTS[6].1), window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ClearHighlight, window, cx| {

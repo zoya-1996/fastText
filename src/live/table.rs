@@ -327,32 +327,60 @@ pub enum TableCommand {
 }
 
 /// How wide `text` has to be given to stay on one line, to the next whole
-/// pixel of the screen.
+/// pixel of the screen. `faces` are the stretches of it set in bold or in
+/// italics, which run wider than the rest.
 ///
 /// Wrapping adds up the widths of the characters one by one. That leaves
 /// out kerning, so it can come to more than the line measures set as a
 /// whole; the larger of the two is what keeps the text from wrapping.
-fn unwrapped_width(text: &str, font: &Font, font_size: Pixels, window: &Window) -> Pixels {
+fn unwrapped_width(
+    text: &str,
+    font: &Font,
+    faces: &[(Range<usize>, HighlightStyle)],
+    font_size: Pixels,
+    window: &Window,
+) -> Pixels {
     let system = window.text_system();
-    let width_of = |text: &str| {
-        let run = TextRun {
-            len: text.len(),
-            font: font.clone(),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        system
-            .shape_line(text.to_string().into(), font_size, &[run], None)
-            .width
+    let font_at = |offset: usize| {
+        let mut font = font.clone();
+        if let Some((_, face)) = faces.iter().find(|(range, _)| range.contains(&offset)) {
+            font.weight = face.font_weight.unwrap_or(font.weight);
+            font.style = face.font_style.unwrap_or(font.style);
+        }
+        font
     };
+    let run = |len: usize, font: Font| TextRun {
+        len,
+        font,
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut by_character = px(0.);
     let mut buffer = [0; 4];
-    let by_character = text
-        .chars()
-        .map(|character| width_of(character.encode_utf8(&mut buffer)))
-        .fold(px(0.), |sum, width| sum + width);
-    let width = width_of(text).max(by_character);
+    for (offset, character) in text.char_indices() {
+        let font = font_at(offset);
+        let written = character.encode_utf8(&mut buffer).to_string();
+        let len = written.len();
+        by_character += system
+            .shape_line(written.into(), font_size, &[run(len, font.clone())], None)
+            .width;
+        match runs.last_mut() {
+            Some(last) if last.font == font => last.len += len,
+            _ => runs.push(run(len, font)),
+        }
+    }
+    let whole = match text.is_empty() {
+        true => px(0.),
+        false => {
+            system
+                .shape_line(text.to_string().into(), font_size, &runs, None)
+                .width
+        }
+    };
+    let width = whole.max(by_character);
     let scale = window.scale_factor();
     px((f32::from(width) * scale).ceil() / scale)
 }
@@ -592,7 +620,7 @@ impl LiveEditor {
         let Some((open, cursor)) = self
             .region
             .as_ref()
-            .and_then(|region| Some((region.table.as_ref()?, region.editor.read(cx).cursor())))
+            .and_then(|region| Some((region.table.as_ref()?, region.caret(cx))))
         else {
             return;
         };
@@ -1033,6 +1061,12 @@ impl LiveEditor {
             self.gutter = gutter;
         }
         let columns = open.cells.aligns.len();
+        // Where the text of the open cell is set in bold or in italics,
+        // which what sizes the cell has to be set in too.
+        let faces = match &region.marks {
+            Some(marks) => marks.faces_of(&region.editor.read(cx).value()).to_vec(),
+            None => Vec::new(),
+        };
         let rows = open
             .cells
             .rows
@@ -1042,7 +1076,7 @@ impl LiveEditor {
                 (0..columns)
                     .map(|column| {
                         if (row_ix, column) == open.cell {
-                            self.render_open_cell(&region.editor, row_ix == 0, window, cx)
+                            self.render_open_cell(&region.editor, &faces, row_ix == 0, window, cx)
                         } else if row_ix == 0 && column >= open.table.header_columns() {
                             self.render_unnamed_header(cx)
                         } else {
@@ -1133,10 +1167,12 @@ impl LiveEditor {
     }
 
     /// The open cell: its editor, laid over the same text set unseen, which
-    /// gives the cell its size in the same frame the text changes.
+    /// gives the cell its size in the same frame the text changes. `faces`
+    /// are the stretches of the text the editor sets in bold or italics.
     fn render_open_cell(
         &self,
         editor: &Entity<EditorState>,
+        faces: &[(Range<usize>, HighlightStyle)],
         header: bool,
         window: &mut Window,
         cx: &App,
@@ -1154,7 +1190,8 @@ impl LiveEditor {
             ..window.text_style().font()
         };
         let line = text.replace(['\n', '\r'], " ");
-        let width = unwrapped_width(&line, &font, self.options.font_size, window);
+        let width = unwrapped_width(&line, &font, faces, self.options.font_size, window);
+        let unseen = StyledText::new(text).with_highlights(faces.to_vec());
         div()
             .relative()
             .min_w(px(2.))
@@ -1165,7 +1202,7 @@ impl LiveEditor {
             // While there is room, the box is as wide as the text on one
             // line and a little more.
             .child(div().h_0().w(width + CELL_SLACK).max_w_full())
-            .child(div().invisible().pr(CELL_SLACK - CELL_SPARE).child(text))
+            .child(div().invisible().pr(CELL_SLACK - CELL_SPARE).child(unseen))
             .child(
                 // The editor reaches out of the text's box by its own
                 // padding and gutter, so that its text starts and wraps

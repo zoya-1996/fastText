@@ -12,7 +12,7 @@ use fasttext::{
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext,
-    component::input::{Redo, Undo},
+    component::input::{Copy, Cut, Redo, Undo},
     point, px,
     test::TestWindowExt as _,
 };
@@ -82,7 +82,11 @@ fn select_open_text(
 ) {
     let live = live(workspace, cx);
     cx.update_window(window, |_, _, cx| {
-        let editor = live.read(cx).region_editor().expect("a block is open").clone();
+        let editor = live
+            .read(cx)
+            .region_editor()
+            .expect("a block is open")
+            .clone();
         editor.update(cx, |editor, cx| {
             let end = editor.value().len();
             editor.set_selected_range(0..end, cx);
@@ -712,14 +716,16 @@ fn commands_reach_the_marker_of_an_item_through_the_document(cx: &mut TestAppCon
     // What is selected is marked where it stands in the text.
     dispatch(Bold, window, cx);
     assert_eq!(text(&workspace, cx), "- **一**二\n");
-    assert_eq!(written(&workspace, cx).as_deref(), Some("**一**二"));
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("- **一**二"));
+    // It is selected still, and a selection brings out no marks.
+    assert_eq!(written(&workspace, cx).as_deref(), Some("一二"));
 
     // A command that changes the marker changes it in the document, and
     // the block is open as what it has become.
     dispatch(OrderedList, window, cx);
     assert_eq!(text(&workspace, cx), "1. **一**二\n");
     assert_eq!(open_source(&workspace, cx).as_deref(), Some("1. **一**二"));
-    assert_eq!(written(&workspace, cx).as_deref(), Some("**一**二"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("一二"));
 
     dispatch(OrderedList, window, cx);
     assert_eq!(text(&workspace, cx), "**一**二\n");
@@ -800,32 +806,78 @@ fn drag(from: Point<Pixels>, to: Point<Pixels>, window: AnyWindowHandle, cx: &mu
     }
 }
 
+/// Presses or lets go of the left button at `position`, as the first press
+/// there or the second of two.
+fn button(
+    down: bool,
+    click_count: usize,
+    position: Point<Pixels>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(window, |_, window, cx| {
+        let event = match down {
+            true => PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            }),
+            false => PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count,
+            }),
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Lets a few frames go by, a tenth of a second in all: less than a press
+/// takes to settle. The editor of the block that is open says in each
+/// that it changed, as it does when its caret blinks.
+fn a_moment(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: &mut TestAppContext) {
+    let live = live(workspace, cx);
+    for _ in 0..6 {
+        cx.update(|cx| {
+            if let Some(editor) = live.read(cx).region_editor().cloned() {
+                editor.update(cx, |_, cx| cx.notify());
+            }
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    cx.run_until_parked();
+}
+
 /// Presses the mouse twice in a row at `position`, as a double click.
 fn double_click_at(position: Point<Pixels>, window: AnyWindowHandle, cx: &mut TestAppContext) {
     for click_count in [1, 2] {
-        cx.update_window(window, |_, window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count,
-                }),
-                cx,
-            );
-        })
-        .unwrap();
+        button(true, click_count, position, window, cx);
+        button(false, click_count, position, window, cx);
         settle(window, cx);
+    }
+}
+
+/// Presses the mouse twice at `position` as a hand does, the second press
+/// a moment after the first, and stops there: nothing has settled yet.
+fn press_twice_at(
+    position: Point<Pixels>,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    for click_count in [1, 2] {
+        button(true, click_count, position, window, cx);
+        button(false, click_count, position, window, cx);
+        a_moment(workspace, window, cx);
     }
 }
 
@@ -5079,7 +5131,10 @@ fn a_press_or_another_key_lets_go_of_all_of_the_document(cx: &mut TestAppContext
     press("cmd-a", window, cx);
     click_row(1, 20., &workspace, window, cx);
     assert!(!all_selected(&workspace, cx));
-    assert_eq!(open_source(&workspace, cx).as_deref(), Some("first paragraph"));
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("first paragraph")
+    );
     assert_eq!(text(&workspace, cx), NOTE);
 }
 
@@ -5098,4 +5153,1883 @@ fn a_key_selects_the_text_of_the_block_that_is_open(cx: &mut TestAppContext) {
     // What is typed then takes its place.
     type_text("replaced", window, cx);
     assert_eq!(text(&workspace, cx), "# Title\n\nreplaced\n\nsecond\n");
+}
+
+// Selecting past the block the selection began in: whole blocks.
+
+fn selected_blocks(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<String> {
+    let live = live(workspace, cx);
+    let range = cx.update(|cx| live.read(cx).selected_blocks_range())?;
+    Some(text(workspace, cx)[range].to_string())
+}
+
+/// Presses and releases the mouse halfway down a row with the shift key.
+fn shift_click_row(
+    row: usize,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    let live = live(workspace, cx);
+    let bounds = cx
+        .update(|cx| live.read(cx).row_bounds(row))
+        .expect("the row is laid out");
+    let position = point(bounds.left() + px(20.), bounds.center().y);
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(window, cx);
+}
+
+const THREE: &str = "first\n\nsecond\n\nthird\n\nfourth\n";
+
+#[gpui_kit::test]
+fn a_click_with_shift_on_another_block_selects_the_blocks_between(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-click", THREE, cx);
+    edit("second", Caret::Offset(2), &workspace, window, cx);
+    // The rows: first, the open block, third, fourth.
+    shift_click_row(2, &workspace, window, cx);
+    assert_eq!(open_source(&workspace, cx), None);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    // Further, with no block open now; and back above where it began.
+    shift_click_row(3, &workspace, window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    shift_click_row(0, &workspace, window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("first\n\nsecond")
+    );
+
+    // Copied as their source.
+    press("cmd-c", window, cx);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("first\n\nsecond"));
+    assert_eq!(text(&workspace, cx), THREE);
+
+    // Delete takes them away with the gap that set them apart, as one
+    // change, and the caret is where they were.
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), "third\n\nfourth\n");
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("third"));
+    assert_eq!(caret_offset(&workspace, cx), Some(0));
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_click_with_shift_and_nothing_open_opens_the_block(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-click-closed", THREE, cx);
+    shift_click_row(1, &workspace, window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+}
+
+#[gpui_kit::test]
+fn a_drag_out_of_a_block_selects_whole_blocks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-drag", THREE, cx);
+    let live = live(&workspace, cx);
+    let row = |row: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(row))
+            .expect("the row is laid out")
+    };
+    let from = row(1, cx);
+    let to = row(3, cx);
+    drag(
+        point(from.left() + px(30.), from.center().y),
+        point(to.left() + px(10.), to.center().y),
+        window,
+        cx,
+    );
+    settle(window, cx);
+    assert_eq!(open_source(&workspace, cx), None);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    // Cut takes them, the gap above them with them.
+    press("cmd-x", window, cx);
+    assert_eq!(text(&workspace, cx), "first\n");
+    let cut = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(cut.as_deref(), Some("second\n\nthird\n\nfourth"));
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_drag_inside_a_block_still_selects_its_text(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-drag-inside", THREE, cx);
+    edit("second", Caret::Start, &workspace, window, cx);
+    let live = live(&workspace, cx);
+    let bounds = cx
+        .update(|cx| live.read(cx).row_bounds(1))
+        .expect("the row is laid out");
+    // Along the line, and a little past its bottom: still the block's text.
+    drag(
+        point(bounds.left() + px(60.), bounds.center().y),
+        point(bounds.left() + px(200.), bounds.bottom() + px(3.)),
+        window,
+        cx,
+    );
+    settle(window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn shift_with_an_arrow_at_the_edge_of_a_block_selects_on_block_by_block(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-shift-arrows", THREE, cx);
+    // Not at the end yet: the text of the block is selected first.
+    edit("second", Caret::Offset(2), &workspace, window, cx);
+    press("shift-right", window, cx);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("second"));
+    edit("second", Caret::End, &workspace, window, cx);
+    press("shift-down", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    press("shift-down", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird\n\nfourth")
+    );
+    // Back, and past where it began.
+    press("shift-up", window, cx);
+    press("shift-up", window, cx);
+    press("shift-up", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("first\n\nsecond")
+    );
+    // An arrow alone lets go, and opens the block at that end.
+    press("up", window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("first"));
+    assert_eq!(text(&workspace, cx), THREE);
+
+    // From the start of a block, upwards.
+    edit("third", Caret::Start, &workspace, window, cx);
+    press("shift-up", window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("second\n\nthird")
+    );
+    // Escape lets go and changes nothing.
+    press("escape", window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+#[gpui_kit::test]
+fn a_plain_click_lets_go_of_the_blocks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("blocks-let-go", THREE, cx);
+    edit("second", Caret::End, &workspace, window, cx);
+    press("shift-down", window, cx);
+    assert!(selected_blocks(&workspace, cx).is_some());
+    click_row(3, 20., &workspace, window, cx);
+    assert_eq!(selected_blocks(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("fourth"));
+    assert_eq!(text(&workspace, cx), THREE);
+}
+
+/// The level the mark in the margin shows, if one is drawn.
+fn heading_mark(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<u8> {
+    let live = live(workspace, cx);
+    cx.update(|cx| live.read(cx).heading_mark(cx))
+}
+
+#[gpui_kit::test]
+fn a_heading_is_written_in_where_its_text_stood(cx: &mut TestAppContext) {
+    // A heading long enough to wrap, under a paragraph.
+    let long = "长".repeat(90);
+    let note = format!("开头的一段。\n\n### {long}\n\n后面\n");
+    let (_scratch, window, workspace) = open_note("heading-place", &note, cx);
+    let live = live(&workspace, cx);
+    let row = |row: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(row))
+            .expect("the row is laid out")
+    };
+    let rendered = row(1, cx);
+
+    edit("开头", Caret::Start, &workspace, window, cx);
+    let (paragraph, _) = lines_of_open_text(&workspace, cx);
+
+    edit("长", Caret::Start, &workspace, window, cx);
+    // The editor holds what the heading says. Its number signs are the
+    // document's, which is as it was.
+    assert_eq!(open_source(&workspace, cx), Some(format!("### {long}")));
+    assert_eq!(written(&workspace, cx).as_deref(), Some(long.as_str()));
+    assert_eq!(text(&workspace, cx), note);
+    let (lines, character) = lines_of_open_text(&workspace, cx);
+    assert!(lines.len() >= 2, "the heading wraps: {lines:?}");
+    // Every line starts at the edge of the page, where the renderer sets
+    // the text of a heading and where a paragraph starts. As source the
+    // first line stood after three signs and a space, two letters in.
+    for line in &lines {
+        assert!(
+            (*line - paragraph[0]).abs() < px(0.75),
+            "each line starts at the edge of the page, {:?}: {lines:?}",
+            paragraph[0]
+        );
+    }
+    // And it wraps where it did, so the heading is as high as it was, but
+    // for the line height of the editor, which is whole pixels.
+    assert!(
+        (row(1, cx).size.height - rendered.size.height).abs() <= px(1.),
+        "open {:?}, rendered {:?}",
+        row(1, cx).size.height,
+        rendered.size.height
+    );
+
+    // So a press on the rendered text puts the caret at the character
+    // that was pressed: just past the third here.
+    press("escape", window, cx);
+    let third = point(
+        lines[0] + character * 3. + px(2.),
+        row(1, cx).top() + px(22.),
+    );
+    click_at(third, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(long.as_str()));
+    assert_eq!(caret_in_editor(&workspace, cx), "长长长".len());
+    // The caret is where it is in the document, past the signs.
+    assert_eq!(
+        caret_offset(&workspace, cx),
+        Some(note.find("长").unwrap() + "长长长".len())
+    );
+}
+
+#[gpui_kit::test]
+fn the_mark_of_a_heading_shows_only_with_the_caret_at_its_head(cx: &mut TestAppContext) {
+    let note = "## 标题\n\n段落\n\n标题二\n===\n";
+    let (_scratch, window, workspace) = open_note("heading-mark", note, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // In the text of the heading nothing shows but the caret.
+    edit("标题", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题"));
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // At its head, where the signs are in the source, the level does.
+    press("home", window, cx);
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+    press("right", window, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+    press("left", window, cx);
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+
+    // Not with text selected from there: that is not a caret.
+    select_open_text(&workspace, window, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // A paragraph has no level to show.
+    edit("段落", Caret::Start, &workspace, window, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // A heading written as a line with a rule under it has no signs to be
+    // kept out of the editor: it opens as its source, as it did.
+    edit("标题二", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题二\n==="));
+    assert_eq!(heading_mark(&workspace, cx), None);
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// A press opens the heading with the caret at its head, and is made
+/// again on the editor a frame or two later, which puts the caret where
+/// the press was. In between the signs showed, for as long as that took:
+/// the user saw them flash at every press on a heading.
+#[gpui_kit::test]
+fn the_mark_of_a_heading_does_not_show_before_a_press_has_placed_the_caret(
+    cx: &mut TestAppContext,
+) {
+    let note = "## 一个不短的标题\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-press", note, cx);
+    let live = live(&workspace, cx);
+    let position = cx.update(|cx| {
+        let live = live.read(cx);
+        let bounds = live.row_bounds(0).expect("the heading is laid out");
+        let margin = fasttext::preview::page_margin(
+            live.viewport_bounds().size.width,
+            fasttext::settings::PageWidth::default(),
+        );
+        point(bounds.left() + margin + px(70.), bounds.center().y)
+    });
+    let button = |down: bool, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let event = match down {
+                true => PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                false => PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+            };
+            window.dispatch_event(event, cx);
+        })
+        .unwrap();
+    };
+
+    // Pressed: the heading is open, and the press not yet made on it.
+    button(true, cx);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| live.read(cx).is_editing()));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), None);
+    // Made: the caret is in the text, and there are no signs to show.
+    button(false, cx);
+    settle(window, cx);
+    assert!(caret_in_editor(&workspace, cx) > 0);
+    assert_eq!(heading_mark(&workspace, cx), None);
+    // At the head they show, as they did.
+    press("home", window, cx);
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+}
+
+#[gpui_kit::test]
+fn what_is_typed_in_a_heading_goes_after_its_signs(cx: &mut TestAppContext) {
+    let note = "## 标题\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-text", note, cx);
+
+    edit("标题", Caret::End, &workspace, window, cx);
+    type_text("新", window, cx);
+    assert_eq!(text(&workspace, cx), "## 标题新\n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题新"));
+    assert_eq!(caret_offset(&workspace, cx), Some("## 标题新".len()));
+
+    // At the head of the text too.
+    press("home", window, cx);
+    type_text("头", window, cx);
+    assert_eq!(text(&workspace, cx), "## 头标题新\n\n段落\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("## 头标题新"));
+
+    // A sign typed inside the text is a sign in the text.
+    type_text("#", window, cx);
+    assert_eq!(text(&workspace, cx), "## 头#标题新\n\n段落\n");
+
+    // A slash at the head of the text is not what the line starts with,
+    // and opens no menu of commands.
+    press("home", window, cx);
+    type_text("/", window, cx);
+    assert_eq!(text(&workspace, cx), "## /头#标题新\n\n段落\n");
+    let live = live(&workspace, cx);
+    assert!(!cx.update(|cx| live.read(cx).slash_menu_is_open(cx)));
+}
+
+#[gpui_kit::test]
+fn a_sign_typed_at_the_head_of_a_heading_makes_it_a_level_deeper(cx: &mut TestAppContext) {
+    let note = "## 标题\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-deeper", note, cx);
+    edit("标题", Caret::Start, &workspace, window, cx);
+
+    type_text("#", window, cx);
+    assert_eq!(text(&workspace, cx), "### 标题\n\n段落\n");
+    // The sign is with the others, not in the text, and the caret is
+    // where it was.
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("### 标题"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), Some(3));
+
+    // One sign is one step to take back.
+    type_text("#", window, cx);
+    assert_eq!(text(&workspace, cx), "#### 标题\n\n段落\n");
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), "### 标题\n\n段落\n");
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+}
+
+#[gpui_kit::test]
+fn a_heading_takes_no_seventh_sign_and_no_space_at_its_head(cx: &mut TestAppContext) {
+    let note = "###### 六\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-deepest", note, cx);
+    edit("六", Caret::Start, &workspace, window, cx);
+    assert_eq!(heading_mark(&workspace, cx), Some(6));
+
+    // A seventh sign would make of it no heading at all.
+    type_text("#", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("六"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+
+    // Space before what a heading says is none of what it says.
+    type_text(" ", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("六"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    // Nor is the space Tab gives there.
+    press("tab", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("六"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert!(!is_dirty(&workspace, cx));
+
+    // Further on in the text a space is a space.
+    press("end", window, cx);
+    type_text(" 级", window, cx);
+    assert_eq!(text(&workspace, cx), "###### 六 级\n\n段落\n");
+}
+
+#[gpui_kit::test]
+fn backspace_at_the_head_of_a_heading_makes_it_a_paragraph(cx: &mut TestAppContext) {
+    let note = "前面\n\n### 标题\n";
+    let (_scratch, window, workspace) = open_note("heading-backspace", note, cx);
+    edit("标题", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题"));
+
+    // The signs go first, all of them: what was a heading is a paragraph.
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), "前面\n\n标题\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("标题"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // And then the paragraph is joined onto what is above it.
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), "前面标题\n");
+
+    // Each is a step to take back.
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), "前面\n\n标题\n");
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+
+    // Not from inside the text: there it takes a character.
+    edit("标题", Caret::End, &workspace, window, cx);
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), "前面\n\n### 标\n");
+}
+
+#[gpui_kit::test]
+fn text_given_signs_and_a_space_is_a_heading_at_once(cx: &mut TestAppContext) {
+    let note = "标题\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-typed", note, cx);
+    edit("标题", Caret::Start, &workspace, window, cx);
+
+    // Signs alone are text still.
+    type_text("##", window, cx);
+    assert_eq!(text(&workspace, cx), "##标题\n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("##标题"));
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // With the space they are a heading's, and out of the editor: the
+    // caret is at the head of the text, where the level shows.
+    type_text(" ", window, cx);
+    assert_eq!(text(&workspace, cx), "## 标题\n\n段落\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("## 标题"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+
+    // What is typed next is what the heading says.
+    type_text("新", window, cx);
+    assert_eq!(text(&workspace, cx), "## 新标题\n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("新标题"));
+
+    // The command for a heading does the same to a paragraph, with the
+    // caret left where it was in the text.
+    edit("段落", Caret::End, &workspace, window, cx);
+    dispatch(Heading3, window, cx);
+    assert_eq!(text(&workspace, cx), "## 新标题\n\n### 段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("段落"));
+    assert_eq!(caret_in_editor(&workspace, cx), "段落".len());
+
+    // Another level changes the signs, in the document.
+    dispatch(Heading1, window, cx);
+    assert_eq!(text(&workspace, cx), "## 新标题\n\n# 段落\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("# 段落"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("段落"));
+
+    // And the same level again takes them off.
+    dispatch(Heading1, window, cx);
+    assert_eq!(text(&workspace, cx), "## 新标题\n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("段落"));
+    assert_eq!(heading_mark(&workspace, cx), None);
+}
+
+#[gpui_kit::test]
+fn return_in_a_heading_leaves_what_is_above_the_caret_a_heading(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("heading-return", "## 前后\n", cx);
+    edit("前后", Caret::Offset("## 前".len()), &workspace, window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), "前".len());
+
+    // In the middle: the heading ends at the caret, and what was after it
+    // is a paragraph, open with the caret at its start.
+    type_text("\n", window, cx);
+    assert_eq!(text(&workspace, cx), "## 前\n\n后\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("后"));
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(block_count(&workspace, cx), 1);
+
+    // At the end: a paragraph is begun under it.
+    edit("前", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("前"));
+    type_text("\n中", window, cx);
+    assert_eq!(text(&workspace, cx), "## 前\n\n中\n\n后\n");
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("中"));
+}
+
+#[gpui_kit::test]
+fn a_heading_given_a_second_line_is_its_source_again(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("heading-two-lines", "## 标题\n\n段落\n", cx);
+    edit("标题", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题"));
+
+    // Text of two lines, as pasted text may be: the first is a heading
+    // still and the second is not, and the block is no heading as it
+    // stands. It shows what it is made of, signs and all.
+    type_text("甲", window, cx);
+    cx.update_window(window, |_, window, cx| window.input("\n乙", cx))
+        .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), "## 标题甲\n乙\n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some("## 标题甲\n乙"));
+    assert_eq!(caret_offset(&workspace, cx), Some("## 标题甲\n乙".len()));
+    assert_eq!(heading_mark(&workspace, cx), None);
+}
+
+#[gpui_kit::test]
+fn a_heading_emptied_and_given_up_goes_with_its_signs(cx: &mut TestAppContext) {
+    let note = "前面\n\n## 标题\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-emptied", note, cx);
+    edit("标题", Caret::End, &workspace, window, cx);
+    select_open_text(&workspace, window, cx);
+    press("backspace", window, cx);
+    // It is a heading that says nothing, for as long as it is open.
+    assert_eq!(text(&workspace, cx), "前面\n\n## \n\n段落\n");
+    assert_eq!(written(&workspace, cx).as_deref(), Some(""));
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+
+    // Given up, it goes: left behind it would be a heading nobody sees.
+    press("escape", window, cx);
+    assert_eq!(text(&workspace, cx), "前面\n\n段落\n");
+
+    // One that was found saying nothing is left as it was found.
+    let empty = "## \n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-found-empty", empty, cx);
+    edit("## ", Caret::Start, &workspace, window, cx);
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some("## "));
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+    press("escape", window, cx);
+    assert_eq!(text(&workspace, cx), empty);
+}
+
+/// A note with a paragraph whose inline elements stand apart, so that a
+/// caret can be at one of them and at no other, or at none.
+const MARKED: &str =
+    "开头\n\n甲乙**加粗**丙丁戊己`代码`庚辛[链接](https://example.com)壬\n\n结尾\n";
+/// That paragraph, and what it says with every mark left out.
+const MARKED_SOURCE: &str = "甲乙**加粗**丙丁戊己`代码`庚辛[链接](https://example.com)壬";
+const MARKED_BARE: &str = "甲乙加粗丙丁戊己代码庚辛链接壬";
+
+/// Opens the block holding `needle` with the caret right before it.
+fn edit_before(
+    needle: &str,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    let offset = text(workspace, cx).find(needle).expect("the text is there");
+    edit(needle, Caret::Document(offset), workspace, window, cx);
+}
+
+/// What is selected in the editor of the block that is open.
+fn selected_in_editor(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> String {
+    let live = live(workspace, cx);
+    cx.update(|cx| {
+        let editor = live.read(cx).region_editor().expect("a block is open");
+        editor.read(cx).selected_text().to_string()
+    })
+}
+
+/// A paragraph was opened as its source, with every mark of every element
+/// in it, wherever the caret was: the user pointed at a word in bold
+/// showing its asterisks while the caret was lines away, and asked for the
+/// marks to show only when the element itself is pressed.
+#[gpui_kit::test]
+fn a_block_opens_without_the_marks_of_its_inline_elements(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-open", MARKED, cx);
+    edit_before("甲乙", &workspace, window, cx);
+    // The editor holds what the paragraph says, and the source is whole.
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some(MARKED_SOURCE));
+    assert_eq!(caret_offset(&workspace, cx), MARKED.find("甲乙"));
+    // Looking is no change.
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert!(!is_dirty(&workspace, cx));
+    press("escape", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert!(!is_dirty(&workspace, cx));
+
+    // Opened from the other end, and by a press.
+    edit("甲乙", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    press("escape", window, cx);
+    click_row(1, 400., &workspace, window, cx);
+    let shown = written(&workspace, cx).expect("the paragraph is open");
+    assert!(
+        !shown.contains("**") && !shown.contains('`'),
+        "a press far from them brought out marks: {shown}"
+    );
+    assert_eq!(text(&workspace, cx), MARKED);
+}
+
+#[gpui_kit::test]
+fn the_marks_of_an_element_show_while_the_caret_is_at_it(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-caret", MARKED, cx);
+    let bold_shown = "甲乙**加粗**丙丁戊己代码庚辛链接壬";
+    // In it: its marks, and those of no other.
+    edit_before("粗**", &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加".len());
+    assert_eq!(caret_offset(&workspace, cx), MARKED.find("粗**"));
+
+    // To its last letter, through its marks, and right after them: at it
+    // still.
+    for at in ["甲乙**加粗", "甲乙**加粗*", "甲乙**加粗**"] {
+        press("right", window, cx);
+        assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+        assert_eq!(caret_in_editor(&workspace, cx), at.len());
+    }
+    // A letter further it is left, and its marks go: the caret is where
+    // it was in the text.
+    press("right", window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙加粗丙".len());
+    assert_eq!(caret_offset(&workspace, cx), MARKED.find("丁戊"));
+
+    // Back to its last letter: after it the caret is in the element, as a
+    // caret is with the letter it comes after.
+    press("left", window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加粗".len());
+
+    // Right before it the caret is at what is written before it, and no
+    // marks show: a press on the first letter of a line that opens with a
+    // word in bold moves nothing. A letter in, it is in the element.
+    edit_before("**加粗", &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙".len());
+    press("right", window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加".len());
+    // Back through its marks to before it: left, and they go.
+    for at in ["甲乙**", "甲乙*"] {
+        press("left", window, cx);
+        assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+        assert_eq!(caret_in_editor(&workspace, cx), at.len());
+    }
+    press("left", window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙".len());
+
+    // Another element: its marks, and the first one's are out of sight.
+    edit_before("链接]", &workspace, window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙加粗丙丁戊己代码庚辛[链接](https://example.com)壬")
+    );
+    // None of it reached the document.
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert!(!is_dirty(&workspace, cx));
+}
+
+#[gpui_kit::test]
+fn what_is_typed_goes_into_the_source_among_its_marks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-typing", MARKED, cx);
+    let with = |paragraph: &str| MARKED.replace(MARKED_SOURCE, paragraph);
+    // Away from every element.
+    edit_before("丁戊", &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    type_text("新", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        with("甲乙**加粗**丙新丁戊己`代码`庚辛[链接](https://example.com)壬")
+    );
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙加粗丙新丁戊己代码庚辛链接壬")
+    );
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+    // And taken away from there: the letter, and no mark.
+    press("backspace", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        with("甲乙**加粗**丁戊己`代码`庚辛[链接](https://example.com)壬")
+    );
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+
+    // In an element it is the element's.
+    edit_before("粗**", &workspace, window, cx);
+    type_text("体", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        with("甲乙**加体粗**丙丁戊己`代码`庚辛[链接](https://example.com)壬")
+    );
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+
+    // After its last letter it is more of it, after its marks it is not,
+    // and before it it is not.
+    edit_before("**丙", &workspace, window, cx);
+    type_text("后", window, cx);
+    edit_before("丙丁", &workspace, window, cx);
+    type_text("外", window, cx);
+    edit_before("**加粗", &workspace, window, cx);
+    type_text("前", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        with("甲乙前**加粗后**外丙丁戊己`代码`庚辛[链接](https://example.com)壬")
+    );
+}
+
+#[gpui_kit::test]
+fn return_splits_a_block_shown_without_marks_where_the_caret_is(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-return", MARKED, cx);
+    edit_before("戊己", &workspace, window, cx);
+    type_text("\n", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        "开头\n\n甲乙**加粗**丙丁\n\n戊己`代码`庚辛[链接](https://example.com)壬\n\n结尾\n"
+    );
+    // What was after the caret is open, shown the same way.
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("戊己`代码`庚辛[链接](https://example.com)壬")
+    );
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("戊己代码庚辛链接壬")
+    );
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+
+    // And Backspace there joins the two again, marks where they were.
+    press("backspace", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(caret_offset(&workspace, cx), MARKED.find("戊己"));
+}
+
+/// What is on the clipboard.
+fn copied(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+/// The first build showed the marks of every element a selection reached:
+/// a paragraph selected to be copied was set anew as it was selected, all
+/// its asterisks out. The user sent a recording of it and asked whether a
+/// selection had to show the source at all. It does not.
+#[gpui_kit::test]
+fn a_selection_brings_out_no_marks_and_is_copied_as_its_source(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-selection", MARKED, cx);
+    let live = live(&workspace, cx);
+    let select = |text: &str, cx: &mut TestAppContext| {
+        let shown = written(&workspace, cx).expect("a block is open");
+        let start = shown.find(text).expect("the text is shown");
+        cx.update(|cx| {
+            let editor = live.read(cx).region_editor().unwrap().clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(start..start + text.len(), cx)
+            });
+        });
+        settle(window, cx);
+    };
+    edit_before("甲乙", &workspace, window, cx);
+
+    // What an element says, and more: nothing moves, and what is copied
+    // is the element, marks and all.
+    select("加粗丙", cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(selected_in_editor(&workspace, cx), "加粗丙");
+    dispatch(Copy, window, cx);
+    assert_eq!(copied(cx).as_deref(), Some("**加粗**丙"));
+    // A part of what it says is copied as that part: its marks around a
+    // part of it would mark nothing.
+    select("粗丙丁", cx);
+    dispatch(Copy, window, cx);
+    assert_eq!(copied(cx).as_deref(), Some("粗丙丁"));
+
+    // All of the block: its source is what is copied, and what shows is
+    // what it says.
+    cx.update_window(window, |_, window, cx| {
+        live.update(cx, |live, cx| live.select_open_block(window, cx));
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    dispatch(Copy, window, cx);
+    assert_eq!(copied(cx).as_deref(), Some(MARKED_SOURCE));
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert!(!is_dirty(&workspace, cx));
+
+    // Cut: copied the same way, and gone from the source with its marks.
+    select("加粗", cx);
+    dispatch(Cut, window, cx);
+    assert_eq!(copied(cx).as_deref(), Some("**加粗**"));
+    assert_eq!(text(&workspace, cx), MARKED.replace("**加粗**", ""));
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+
+    // The marks that were out when the selection began stay out: the caret
+    // rested in the element, and selecting from there moves nothing.
+    edit_before("粗**", &workspace, window, cx);
+    let bold_shown = "甲乙**加粗**丙丁戊己代码庚辛链接壬";
+    assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+    for _ in 0..5 {
+        press("shift-right", window, cx);
+        assert_eq!(written(&workspace, cx).as_deref(), Some(bold_shown));
+    }
+    assert_eq!(selected_in_editor(&workspace, cx), "粗**丙丁");
+    // What is typed takes its place, as it would in the source.
+    type_text("新", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        MARKED.replace("**加粗**丙丁", "**加新")
+    );
+}
+
+#[gpui_kit::test]
+fn a_command_reads_the_source_of_a_block_shown_without_marks(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-command", MARKED, cx);
+    let live = live(&workspace, cx);
+    edit_before("甲乙", &workspace, window, cx);
+    let plain = MARKED_BARE.find("丁戊").unwrap();
+    cx.update(|cx| {
+        let editor = live.read(cx).region_editor().unwrap().clone();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_range(plain..plain + "丁戊".len(), cx)
+        });
+    });
+    settle(window, cx);
+
+    // Past the marks the editor does not show: the place is the source's.
+    dispatch(Bold, window, cx);
+    let bold = MARKED.replace("丙丁戊己", "丙**丁戊**己");
+    assert_eq!(text(&workspace, cx), bold);
+    assert_eq!(selected_in_editor(&workspace, cx), "丁戊");
+    // What was made bold is selected still, and shows as bold text: a
+    // selection brings out no marks, its own neither.
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("甲乙**加粗**丙**丁戊**己`代码`庚辛[链接](https://example.com)壬")
+    );
+    // And taken off by the same command: all of what the element says is
+    // selected, which is the element.
+    dispatch(Bold, window, cx);
+    assert_eq!(text(&workspace, cx), MARKED);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(selected_in_editor(&workspace, cx), "丁戊");
+
+    // A command for the line, with the caret alone: the block is a
+    // heading, shown the same way, and the caret where it was.
+    press("right", window, cx);
+    dispatch(Heading2, window, cx);
+    assert_eq!(text(&workspace, cx), MARKED.replace("甲乙", "## 甲乙"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    assert_eq!(
+        caret_offset(&workspace, cx),
+        MARKED.find("己`").map(|at| at + "## ".len())
+    );
+}
+
+/// Where a letter of the block that is open is drawn: `text`, the first
+/// place it shows at.
+fn letter_drawn(
+    text: &str,
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Bounds<Pixels> {
+    let live = live(workspace, cx);
+    cx.update(|cx| {
+        let editor = live.read(cx).region_editor().expect("a block is open");
+        let editor = editor.read(cx);
+        let start = editor.value().find(text).expect("the text is shown");
+        editor.range_to_bounds(&(start..start + text.len()))
+    })
+    .expect("the letter is laid out")
+}
+
+/// While a press is held nothing is put back or taken out: the text would
+/// move under the pointer that is selecting it. Nor right after it: a
+/// second press may follow, and is to find the word where the first did.
+#[gpui_kit::test]
+fn the_marks_of_what_is_pressed_come_out_once_the_press_has_settled(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-press", MARKED, cx);
+    edit_before("甲乙", &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    // On the second letter of what is bold.
+    let letter = MARKED_BARE.find("粗").unwrap();
+    let drawn = letter_drawn("粗", &workspace, cx);
+    let position = point(drawn.left() + px(3.), drawn.center().y);
+
+    // Held: the caret is there, and the text as it was.
+    button(true, 1, position, window, cx);
+    settle(window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), letter);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    // Over, and a moment on: still.
+    button(false, 1, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    // Settled: the marks of what the caret is in.
+    settle(window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙**加粗**丙丁戊己代码庚辛链接壬")
+    );
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加".len());
+    assert_eq!(text(&workspace, cx), MARKED);
+
+    // A key does not wait: pressed right after a press, it is answered
+    // with what the caret is in by then.
+    press("escape", window, cx);
+    edit_before("甲乙", &workspace, window, cx);
+    button(true, 1, position, window, cx);
+    button(false, 1, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(MARKED_BARE));
+    cx.update_window(window, |_, window, cx| window.press("right", cx))
+        .unwrap();
+    a_moment(&workspace, window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙**加粗**丙丁戊己代码庚辛链接壬")
+    );
+    assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加粗".len());
+}
+
+/// Two presses on a word select that word. With the marks of the word put
+/// back at the first press, the word had moved aside by the time the
+/// second came, which selected what stood there then.
+#[gpui_kit::test]
+fn two_presses_on_a_word_select_it_and_bring_out_no_marks(cx: &mut TestAppContext) {
+    let note = "开头\n\nalpha **beta gamma** delta\n\n结尾\n";
+    let shown = "alpha beta gamma delta";
+    let (_scratch, window, workspace) = open_note("marks-two-presses", note, cx);
+    // Where the word is drawn, which is where the editor has it.
+    edit("alpha", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(shown));
+    // On its second letter: the caret the first press leaves is in what
+    // is bold.
+    let drawn = letter_drawn("e", &workspace, cx);
+    let position = point(drawn.left() + px(3.), drawn.center().y);
+    press("escape", window, cx);
+
+    // On the block as it is drawn: the first press opens it.
+    press_twice_at(position, &workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "beta");
+    assert_eq!(written(&workspace, cx).as_deref(), Some(shown));
+    // And none once all has settled: it is a selection.
+    settle(window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "beta");
+    assert_eq!(written(&workspace, cx).as_deref(), Some(shown));
+    assert_eq!(text(&workspace, cx), note);
+
+    // In the block already open, with the caret resting far off.
+    press("escape", window, cx);
+    edit("alpha", Caret::End, &workspace, window, cx);
+    press_twice_at(position, &workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "beta");
+    assert_eq!(written(&workspace, cx).as_deref(), Some(shown));
+}
+
+/// The user pressed twice on the first word of a heading, `二`, and saw
+/// the comma after it selected: the editor took the word after the place
+/// between letters nearest to the press, and a press on the right half of
+/// a letter is nearest to the place after it.
+#[gpui_kit::test]
+fn two_presses_on_the_right_half_of_a_letter_select_its_word(cx: &mut TestAppContext) {
+    let note = "## 二、背景\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("two-presses-right-half", note, cx);
+    edit("二、", Caret::End, &workspace, window, cx);
+    let first = letter_drawn("二", &workspace, cx);
+    let last = letter_drawn("景", &workspace, cx);
+    press("escape", window, cx);
+
+    // The right half of the first letter: that letter, not the comma.
+    let position = point(first.right() - px(3.), first.center().y);
+    press_twice_at(position, &workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "二");
+    // And the left half, as it did.
+    press("escape", window, cx);
+    let position = point(first.left() + px(3.), first.center().y);
+    press_twice_at(position, &workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "二");
+    // The right half of the last letter of all: that letter, where there
+    // was no word after it to select and nothing was.
+    press("escape", window, cx);
+    let position = point(last.right() - px(3.), last.center().y);
+    press_twice_at(position, &workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "景");
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// The editor reads a press anywhere on the last letter of a line as one
+/// at the end of the line, where there is no word: two presses there
+/// selected nothing.
+
+#[gpui_kit::test]
+fn two_presses_on_the_last_letter_of_a_line_select_its_word(cx: &mut TestAppContext) {
+    let note = "开头\n\nalpha beta\n";
+    let (_scratch, window, workspace) = open_note("two-presses-last-word", note, cx);
+    edit("alpha", Caret::Start, &workspace, window, cx);
+    let live = live(&workspace, cx);
+    let last = cx
+        .update(|cx| {
+            let editor = live.read(cx).region_editor().unwrap().read(cx);
+            let end = editor.value().len();
+            editor.range_to_bounds(&(end - 1..end))
+        })
+        .expect("the letter is laid out");
+    for x in [last.right() - px(2.), last.left() + px(2.)] {
+        press("escape", window, cx);
+        press_twice_at(point(x, last.center().y), &workspace, window, cx);
+        assert_eq!(selected_in_editor(&workspace, cx), "beta");
+    }
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// The first of two presses on the first word of a heading puts the caret
+/// at its head, where the number signs show, and the second selects the
+/// word, where they do not: they showed in between, for as long as the
+/// second press took to come (the user's recording has them for seven
+/// frames).
+#[gpui_kit::test]
+fn the_mark_of_a_heading_waits_for_a_press_to_settle(cx: &mut TestAppContext) {
+    let note = "## 二、背景\n\n段落\n";
+    let (_scratch, window, workspace) = open_note("heading-two-presses", note, cx);
+    edit("二、", Caret::End, &workspace, window, cx);
+    let first = letter_drawn("二", &workspace, cx);
+    let position = point(first.left() + px(3.), first.center().y);
+    press("escape", window, cx);
+
+    // One press there: the caret is at the head, and nothing shows yet.
+    button(true, 1, position, window, cx);
+    button(false, 1, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), None);
+    // The second: the word, and nothing shown in between or after.
+    button(true, 2, position, window, cx);
+    button(false, 2, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "二");
+    assert_eq!(heading_mark(&workspace, cx), None);
+    settle(window, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+
+    // One press that is left to settle shows them, as the caret is at the
+    // head to stay.
+    press("escape", window, cx);
+    button(true, 1, position, window, cx);
+    button(false, 1, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(heading_mark(&workspace, cx), None);
+    settle(window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+}
+
+#[gpui_kit::test]
+fn headings_and_items_are_shown_without_the_marks_in_them(cx: &mut TestAppContext) {
+    let note = "## 标题里的**粗**字\n\n- 项里的`码`和[链](a.md)接着写\n\n> 引用的*斜*字\n";
+    let (_scratch, window, workspace) = open_note("marks-blocks", note, cx);
+    // A heading: without its number signs too, which are not the editor's.
+    edit("标题里的", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题里的粗字"));
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("## 标题里的**粗**字")
+    );
+    assert_eq!(heading_mark(&workspace, cx), Some(2));
+    // A sign typed at its head is one of its signs still.
+    type_text("#", window, cx);
+    assert_eq!(text(&workspace, cx), note.replace("## 标题", "### 标题"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("标题里的粗字"));
+    press("cmd-z", window, cx);
+    assert_eq!(text(&workspace, cx), note);
+
+    // An item of a list, after its marker.
+    edit("项里的", Caret::End, &workspace, window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("项里的码和链接着写")
+    );
+    type_text("完", window, cx);
+    assert_eq!(text(&workspace, cx), note.replace("接着写", "接着写完"));
+    press("cmd-z", window, cx);
+
+    // A quote, which is its source but for those marks.
+    edit("引用的", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("> 引用的斜字"));
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// A highlight is written with a tag, and a paragraph that opens with one
+/// was taken for raw HTML: it opened set as code, all of its tag showing.
+#[gpui_kit::test]
+fn a_paragraph_that_opens_with_a_highlight_is_text(cx: &mut TestAppContext) {
+    let tagged = "<mark style=\"background-color: #fff3a3\">重点</mark>后面的话";
+    let note = format!("{tagged}\n\n结尾\n");
+    let (_scratch, window, workspace) = open_note("marks-highlight", &note, cx);
+    let live = live(&workspace, cx);
+    edit("后面的话", Caret::End, &workspace, window, cx);
+    assert!(cx.update(|cx| live.read(cx).conceals_marks()));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("重点后面的话"));
+    assert_eq!(open_source(&workspace, cx).as_deref(), Some(tagged));
+    // In the highlight, its tags; before it, at the head of the line,
+    // none.
+    edit_before("点</mark>", &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(tagged));
+    edit("重点", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("重点后面的话"));
+    assert_eq!(text(&workspace, cx), note);
+}
+
+#[gpui_kit::test]
+fn a_link_by_a_name_is_shown_as_its_text_where_the_name_is_defined(cx: &mut TestAppContext) {
+    let note = "见[网站][site]和[别处][nowhere]。\n\n[site]: https://example.com\n";
+    let (_scratch, window, workspace) = open_note("marks-reference", note, cx);
+    edit("见", Caret::Start, &workspace, window, cx);
+    // The one that is a link, and the other as it is written.
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("见网站和[别处][nowhere]。")
+    );
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// Code has no inline elements: every letter of it counts, and shows.
+#[gpui_kit::test]
+fn code_begun_in_text_is_shown_as_it_is_written(cx: &mut TestAppContext) {
+    let (_scratch, window, workspace) = open_note("marks-code", "一段**粗**字\n", cx);
+    let live = live(&workspace, cx);
+    let conceals = |cx: &mut TestAppContext| cx.update(|cx| live.read(cx).conceals_marks());
+    edit("一段", Caret::Start, &workspace, window, cx);
+    assert!(conceals(cx));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("一段粗字"));
+
+    // A fence typed before it: from then on it is code.
+    type_text("```\n", window, cx);
+    assert!(text(&workspace, cx).starts_with("```\n一段**粗**字"));
+    assert!(!conceals(cx));
+    let shown = written(&workspace, cx).expect("the code is open");
+    assert!(shown.contains("**粗**"), "{shown}");
+}
+
+/// An input method composes in the text as it stands, and what it gives
+/// in the end goes into the source where the caret was.
+#[gpui_kit::test]
+fn an_input_method_composes_among_marks_that_are_out_of_sight(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (_scratch, window, workspace) = open_note("marks-composing", MARKED, cx);
+    let live = live(&workspace, cx);
+    edit_before("丁戊", &workspace, window, cx);
+    let editor = cx.update(|cx| live.read(cx).region_editor().unwrap().clone());
+
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(None, "xin", None, window, cx);
+        });
+    })
+    .unwrap();
+    settle(window, cx);
+    // Still composing, in the text as it was shown.
+    let composing = cx
+        .update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.marked_text_range(window, cx))
+        })
+        .unwrap();
+    assert!(composing.is_some(), "the composition was broken off");
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙加粗丙xin丁戊己代码庚辛链接壬")
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(None, "新", window, cx);
+        });
+    })
+    .unwrap();
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), MARKED.replace("丙丁", "丙新丁"));
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("甲乙加粗丙新丁戊己代码庚辛链接壬")
+    );
+}
+
+/// What the change is for: a paragraph opened to be written in is where
+/// it was. Two highlights are written with tags as long as a line of the
+/// page, and opened with them the paragraph was a line higher.
+#[gpui_kit::test]
+fn a_paragraph_with_long_tags_is_no_higher_when_it_opens(cx: &mut TestAppContext) {
+    let tag = "<mark style=\"background-color: #fff3a3\">";
+    let note = format!(
+        "开头\n\n这里{tag}高亮一处</mark>，那里{tag}又高亮一处</mark>，别的都是平常的字。\n\n结尾\n"
+    );
+    let (_scratch, window, workspace) = open_note("marks-height", &note, cx);
+    let live = live(&workspace, cx);
+    let height = |cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(1))
+            .expect("the paragraph is laid out")
+            .size
+            .height
+    };
+    let drawn = height(cx);
+    edit("这里", Caret::Start, &workspace, window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("这里高亮一处，那里又高亮一处，别的都是平常的字。")
+    );
+    let open = height(cx);
+    assert!(
+        (open - drawn).abs() < px(2.),
+        "drawn {drawn:?} high, and {open:?} open to be written in"
+    );
+}
+
+/// A cell of a table opened with the address of a link in it was as wide
+/// as that address is long, and the table with it.
+#[gpui_kit::test]
+fn a_cell_of_a_table_is_shown_without_the_marks_in_it(cx: &mut TestAppContext) {
+    let note =
+        "| 名称 | 说明 |\n| --- | --- |\n| **粗**字 | 见[文档](https://example.com/doc)第三节 |\n";
+    let (_scratch, window, workspace) = open_note("marks-cell", note, cx);
+    let live = live(&workspace, cx);
+    let cell = |row: usize, column: usize, at: CellCaret| Caret::Cell { row, column, at };
+    // From the left of its first column to the right of its last.
+    let table_width = |cx: &mut TestAppContext| {
+        cell_bounds(0, (1, 1), &workspace, cx).right()
+            - cell_bounds(0, (1, 0), &workspace, cx).left()
+    };
+    let drawn = table_width(cx);
+
+    // With the caret away from the link: what the cell says.
+    edit("| 名称", cell(1, 1, CellCaret::End), &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("见文档第三节"));
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("见[文档](https://example.com/doc)第三节")
+    );
+    assert_eq!(text(&workspace, cx), note);
+    assert!(!is_dirty(&workspace, cx));
+    // And the table is as wide as it was drawn.
+    let open = table_width(cx);
+    assert!(
+        (open - drawn).abs() < px(2.),
+        "the table was {drawn:?} wide, and is {open:?} with a cell open"
+    );
+
+    // What is typed goes into the cell's source, after the link.
+    type_text("完", window, cx);
+    assert_eq!(text(&workspace, cx), note.replace("第三节 |", "第三节完 |"));
+    assert_eq!(written(&workspace, cx).as_deref(), Some("见文档第三节完"));
+    assert_eq!(
+        caret_offset(&workspace, cx),
+        text(&workspace, cx).find("完").map(|at| at + "完".len())
+    );
+
+    // The caret brought to the link: its marks.
+    for _ in 0..4 {
+        press("left", window, cx);
+    }
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("见[文档](https://example.com/doc)第三节完")
+    );
+    let link = cx
+        .update_window(window, |_, window, cx| {
+            live.read(cx).link_at_caret(window, cx)
+        })
+        .unwrap();
+    assert_eq!(link.as_deref(), Some("https://example.com/doc"));
+
+    // All of a cell selected, as Tab leaves it: what it says, selected,
+    // and copied as its source.
+    edit("| 名称", cell(1, 0, CellCaret::All), &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("粗字"));
+    assert_eq!(selected_in_editor(&workspace, cx), "粗字");
+    dispatch(Copy, window, cx);
+    assert_eq!(copied(cx).as_deref(), Some("**粗**字"));
+    edit("| 名称", cell(1, 0, CellCaret::End), &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("粗字"));
+    type_text("新", window, cx);
+    assert!(
+        text(&workspace, cx).contains("| **粗**字新"),
+        "{}",
+        text(&workspace, cx)
+    );
+}
+
+/// What starts a block at the head of a line is text in a cell.
+#[gpui_kit::test]
+fn a_cell_that_reads_like_a_heading_or_an_item_is_text(cx: &mut TestAppContext) {
+    let note = "| 名称 | 说明 |\n| --- | --- |\n| # 一 | - 二和`码` |\n";
+    let (_scratch, window, workspace) = open_note("marks-cell-text", note, cx);
+    let cell = |row: usize, column: usize, at: CellCaret| Caret::Cell { row, column, at };
+    edit("| 名称", cell(1, 0, CellCaret::End), &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some("# 一"));
+    edit(
+        "| 名称",
+        cell(1, 1, CellCaret::Start),
+        &workspace,
+        window,
+        cx,
+    );
+    assert_eq!(written(&workspace, cx).as_deref(), Some("- 二和码"));
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// A block that is open may be higher than it is drawn: the address of a
+/// link shows in it, lines of it. A press on the block below closes it,
+/// and all that is below moves up by those lines, the pressed block out
+/// from under the pointer. A hand does not hold still for a press: the
+/// least move of it was then a drag that had left the block, and blocks
+/// were selected whole. The user asked why a press sometimes selected all
+/// of a text.
+#[gpui_kit::test]
+fn a_press_under_a_block_that_was_higher_open_is_a_press(cx: &mut TestAppContext) {
+    let long = "https://example.com/".to_string() + &"a/very/long/path/".repeat(14);
+    let note = format!(
+        "开头的一段，里面有一个[链接]({long})，后面还有字\n\n下面的一段，点在这里\n\n再下面的一段\n\n最后一段\n"
+    );
+    let (_scratch, window, workspace) = open_note("press-not-drag", &note, cx);
+    let live = live(&workspace, cx);
+    let row = |row: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(row))
+            .expect("the row is laid out")
+    };
+    let drawn = row(1, cx);
+    for (dx, dy) in [(1., 0.), (0., 1.), (2., 2.), (-3., -1.)] {
+        press("escape", window, cx);
+        // The caret in the link: its address shows, and the block is
+        // lines higher than it is drawn.
+        edit_before("接](", &workspace, window, cx);
+        settle(window, cx);
+        let below = row(1, cx);
+        assert!(
+            below.top() > drawn.top() + px(40.),
+            "the block below is at {:?}, and at {:?} with nothing open",
+            below.top(),
+            drawn.top()
+        );
+        // A press on the block below, and the hand moves a little before
+        // it lets go.
+        let position = point(below.left() + px(300.), below.center().y);
+        button(true, 1, position, window, cx);
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let moved = point(position.x + px(dx), position.y + px(dy));
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: moved,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        button(false, 1, moved, window, cx);
+        settle(window, cx);
+        // The block that was pressed is open, with a caret in it.
+        assert_eq!(
+            selected_blocks(&workspace, cx),
+            None,
+            "moved by ({dx}, {dy})"
+        );
+        assert_eq!(
+            open_source(&workspace, cx).as_deref(),
+            Some("下面的一段，点在这里")
+        );
+        assert_eq!(selected_in_editor(&workspace, cx), "");
+    }
+    assert_eq!(text(&workspace, cx), note);
+
+    // A drag out of the block still selects blocks whole.
+    press("escape", window, cx);
+    edit("下面的一段", Caret::Start, &workspace, window, cx);
+    let (from, to) = (row(1, cx), row(3, cx));
+    drag(
+        point(from.left() + px(300.), from.center().y),
+        point(to.left() + px(300.), to.center().y),
+        window,
+        cx,
+    );
+    settle(window, cx);
+    assert_eq!(
+        selected_blocks(&workspace, cx).as_deref(),
+        Some("下面的一段，点在这里\n\n再下面的一段\n\n最后一段")
+    );
+}
+
+/// The marks of what is pressed come out soon after the press, sooner
+/// than a slow second press comes: the word has moved aside by then, and
+/// what is under the pointer is a mark or the word before. The second
+/// press is for the word the first was on all the same.
+#[gpui_kit::test]
+fn a_second_press_that_is_slow_to_come_selects_the_word_first_pressed(cx: &mut TestAppContext) {
+    let note = "开头\n\nalpha **beta gamma** delta\n\n结尾\n";
+    let (_scratch, window, workspace) = open_note("marks-slow-second-press", note, cx);
+    edit("alpha", Caret::End, &workspace, window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("alpha beta gamma delta")
+    );
+    let drawn = letter_drawn("e", &workspace, cx);
+    let position = point(drawn.left() + px(3.), drawn.center().y);
+
+    // The first press, and long enough for it to settle: the marks are
+    // out, and the word two letters further along.
+    button(true, 1, position, window, cx);
+    button(false, 1, position, window, cx);
+    settle(window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("alpha **beta gamma** delta")
+    );
+    assert!(letter_drawn("e", &workspace, cx).left() > drawn.right());
+
+    // The second, where the first was.
+    button(true, 2, position, window, cx);
+    button(false, 2, position, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "beta");
+    assert_eq!(text(&workspace, cx), note);
+}
+
+/// Presses the left button at `position` and answers where the page is
+/// scrolled to right then, before a frame is drawn: what the next frame
+/// shows. Then lets go.
+fn scrolled_to_as_pressed(
+    position: Point<Pixels>,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) -> usize {
+    let live = live(workspace, cx);
+    let scrolled_to = cx
+        .update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            live.read(cx).top_offset()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    button(false, 1, position, window, cx);
+    scrolled_to
+}
+
+/// The block that is open is not always as high as it is drawn closed: a
+/// quote of two lines is a line higher, code has its fences, and a title
+/// was half a point higher. When it closes for a block below it, the page
+/// goes up by that much to keep what was pressed under the pointer. At
+/// the top of the page there is nowhere to go up to, and the list, asked
+/// all the same, left its first row out of view: for a frame the whole
+/// page stood a row higher, and came back in the next. The user's
+/// recording has that frame every time they went from the title to the
+/// paragraph under it.
+#[gpui_kit::test]
+fn leaving_the_first_block_of_the_page_leaves_the_page_where_it_is(cx: &mut TestAppContext) {
+    for (name, note, first, below) in [
+        (
+            "leaving-code",
+            "```\n一行代码\n```\n\n## 第二个标题\n\n这是正文的一段。\n",
+            "一行",
+            "这是正文",
+        ),
+        (
+            "leaving-a-quote",
+            "> 引用的一行\n> 和另一行\n\n中间的一段。\n\n这是正文的一段。\n",
+            "引用",
+            "这是正文",
+        ),
+    ] {
+        let (_scratch, window, workspace) = open_note(name, note, cx);
+        let live = live(&workspace, cx);
+        let rows = cx.update(|cx| live.read(cx).block_count());
+        let row = |row: usize, cx: &mut TestAppContext| {
+            cx.update(|cx| live.read(cx).row_bounds(row))
+                .expect("the row is laid out")
+        };
+        let drawn = row(0, cx).size.height;
+
+        // The first block open is higher than it was drawn.
+        edit(first, Caret::Start, &workspace, window, cx);
+        assert!(row(0, cx).size.height > drawn, "{name}");
+        assert_eq!(cx.update(|cx| live.read(cx).top_offset()), 0);
+
+        // A press on the paragraph that ends the page: nothing of the page
+        // is out of view, not for a frame.
+        let last = row(rows - 1, cx);
+        let position = point(last.center().x, last.center().y);
+        let as_pressed = scrolled_to_as_pressed(position, &workspace, window, cx);
+        assert_eq!(as_pressed, 0, "{name}: the page as the press is made");
+        settle(window, cx);
+        assert_eq!(cx.update(|cx| live.read(cx).top_offset()), 0, "{name}");
+        assert!(
+            open_source(&workspace, cx).is_some_and(|open| open.contains(below)),
+            "{name}: {:?}",
+            open_source(&workspace, cx)
+        );
+        assert_eq!(row(0, cx).size.height, drawn, "{name}");
+
+        // Stepping down out of the first block by the keyboard leaves the
+        // page where it is too.
+        edit(first, Caret::End, &workspace, window, cx);
+        press("down", window, cx);
+        press("down", window, cx);
+        assert_ne!(caret_offset(&workspace, cx), Some(0), "{name}");
+        assert_eq!(
+            cx.update(|cx| live.read(cx).top_offset()),
+            0,
+            "{name}: after stepping down"
+        );
+        assert_eq!(row(0, cx).size.height, drawn, "{name}");
+    }
+}
+
+/// A heading is as high open as it is drawn, whatever its degree. The
+/// editor sets its lines a whole number of points high, and the renderer
+/// set them as high as the size came to: a title of 32 points stood in
+/// lines of 41.6, and was half a point higher open, so that the page
+/// under it moved by a pixel of the screen at every press on the title.
+#[gpui_kit::test]
+fn a_heading_of_any_degree_is_as_high_open_as_drawn(cx: &mut TestAppContext) {
+    let note = "# 一级的标题\n\n## 二级的标题\n\n### 三级的标题\n\n#### 四级的标题\n\n##### 五级的标题\n\n###### 六级的标题\n\n尾\n";
+    let (_scratch, window, workspace) = open_note("heading-heights", note, cx);
+    let live = live(&workspace, cx);
+    let tops = |cx: &mut TestAppContext| -> Vec<Pixels> {
+        cx.update(|cx| {
+            (0..7)
+                .map(|row| {
+                    let bounds = live.read(cx).row_bounds(row);
+                    bounds.expect("the row is laid out").top()
+                })
+                .collect()
+        })
+    };
+    let drawn = tops(cx);
+    for needle in ["一级", "二级", "三级", "四级", "五级", "六级"] {
+        // With the caret in it, and at its head, where its number signs
+        // show.
+        for caret in [Caret::End, Caret::Start] {
+            edit(needle, caret, &workspace, window, cx);
+            assert_eq!(tops(cx), drawn, "with the heading {needle} open");
+        }
+    }
+}
+
+/// What every frame of the window showed of the page, for the tests that
+/// look at each: a flash is a frame, and is over by the time a test that
+/// waits for things to come to rest looks.
+mod frames {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// One frame.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Seen {
+        /// The block the page is scrolled to.
+        pub scrolled_to: usize,
+        /// Where each row is, those that are laid out.
+        pub rows: Vec<Option<Bounds<Pixels>>>,
+        /// The text drawn, each with where it is.
+        pub texts: Vec<(String, Bounds<Pixels>)>,
+        /// Where the first letter of the block that is open is drawn.
+        pub first_letter: Option<Bounds<Pixels>>,
+        /// The caret as the status bar tells of it.
+        pub caret_shown: Option<usize>,
+        /// Whether the editor of the open block draws a caret while the
+        /// press that opened it has yet to put the caret where it goes.
+        pub caret_before_its_place: bool,
+    }
+
+    pub type Log = Rc<RefCell<Vec<Seen>>>;
+
+    /// Notes every frame the window draws from here on.
+    pub fn watch(
+        workspace: &Entity<Workspace>,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Log {
+        let frames = Log::default();
+        let weak = workspace.downgrade();
+        let log = frames.clone();
+        cx.update_window(window, |_, _, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.watch_frames(
+                    move |window, cx| {
+                        let Some(workspace) = weak.upgrade() else {
+                            return;
+                        };
+                        let live = workspace.read(cx).active_live().clone();
+                        let live = live.read(cx);
+                        let rows = (0..live.block_count() + 1)
+                            .map(|row| live.row_bounds(row))
+                            .collect();
+                        let editor = live.region_editor().map(|editor| editor.read(cx));
+                        let first_letter = editor.and_then(|editor| {
+                            let first = editor.value().chars().next()?;
+                            editor.range_to_bounds(&(0..first.len_utf8()))
+                        });
+                        let focused = editor.is_some_and(|editor| {
+                            gpui_kit::Focusable::focus_handle(editor, cx).is_focused(window)
+                        });
+                        let texts = gpui_kit::base::test_support::texts(window)
+                            .iter()
+                            .filter(|text| text.visible())
+                            .map(|text| (text.text().to_string(), text.bounds()))
+                            .collect();
+                        log.borrow_mut().push(Seen {
+                            scrolled_to: live.top_offset(),
+                            rows,
+                            texts,
+                            first_letter,
+                            caret_shown: live.caret_shown(cx),
+                            caret_before_its_place: focused && live.press_is_pending(),
+                        });
+                    },
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        frames
+    }
+
+    /// What of the frames after `before`, the last of them left out, was
+    /// neither as in `before` nor as in that last one: something that
+    /// showed for a frame and was gone.
+    pub fn out_of_place(frames: &[Seen], before: usize) -> Vec<String> {
+        let (first, last) = (&frames[before], frames.last().expect("frames were drawn"));
+        let mut said = Vec::new();
+        for (ix, seen) in frames.iter().enumerate().skip(before + 1) {
+            let at = ix - before;
+            if seen.caret_before_its_place {
+                said.push(format!(
+                    "frame +{at}: a caret is drawn before the press has placed it"
+                ));
+            }
+            if ix + 1 == frames.len() {
+                break;
+            }
+            if seen.scrolled_to != first.scrolled_to && seen.scrolled_to != last.scrolled_to {
+                said.push(format!("frame +{at}: scrolled to {}", seen.scrolled_to));
+            }
+            if seen.caret_shown != first.caret_shown && seen.caret_shown != last.caret_shown {
+                said.push(format!(
+                    "frame +{at}: the caret is told at {:?} (before {:?}, after {:?})",
+                    seen.caret_shown, first.caret_shown, last.caret_shown
+                ));
+            }
+            for (row, bounds) in seen.rows.iter().enumerate() {
+                let (was, is) = (first.rows.get(row), last.rows.get(row));
+                if Some(bounds) != was && Some(bounds) != is {
+                    said.push(format!(
+                        "frame +{at}: row {row} at {bounds:?} (before {was:?}, after {is:?})"
+                    ));
+                }
+            }
+            for text in &seen.texts {
+                if !first.texts.contains(text) && !last.texts.contains(text) {
+                    let short: String = text.0.chars().take(10).collect();
+                    said.push(format!("frame +{at}: {short:?} at {:?}", text.1));
+                }
+            }
+            if seen.first_letter != first.first_letter && seen.first_letter != last.first_letter {
+                said.push(format!(
+                    "frame +{at}: the open block's text at {:?} (before {:?}, after {:?})",
+                    seen.first_letter, first.first_letter, last.first_letter
+                ));
+            }
+        }
+        said
+    }
+}
+
+/// Presses on every row in view from every other, a hand's width into its
+/// text, and answers what any frame held that was neither as before the
+/// press nor as after it, by the pair of rows.
+fn frames_out_of_place_between_rows(
+    scrolled_by: Pixels,
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) -> Vec<String> {
+    let live = live(workspace, cx);
+    let seen = frames::watch(workspace, window, cx);
+    let step = |frames: usize, cx: &mut TestAppContext| {
+        for _ in 0..frames {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    };
+    press("escape", window, cx);
+    cx.update(|cx| {
+        live.update(cx, |live, cx| {
+            live.scroll_to_offset(0, cx);
+            live.scroll_by(scrolled_by, cx);
+        })
+    });
+    settle(window, cx);
+    step(2, cx);
+    let viewport = cx.update(|cx| workspace.read(cx).active_live().read(cx).viewport_bounds());
+    let at_rest = seen.borrow().last().cloned().expect("a frame was drawn");
+    // Where the text of the page begins, and the rows wholly in view.
+    let text_left = at_rest
+        .texts
+        .iter()
+        .filter(|text| viewport.contains(&text.1.origin))
+        .map(|text| text.1.left())
+        .fold(viewport.right(), |left, text| left.min(text));
+    let in_view: Vec<usize> = at_rest
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row, bounds)| {
+            let bounds = (*bounds)?;
+            (bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()).then_some(row)
+        })
+        .take(7)
+        .collect();
+    assert!(in_view.len() >= 4, "rows in view: {in_view:?}");
+    let place = |row: usize, seen: &frames::Log| {
+        let bounds = seen.borrow().last()?.rows.get(row).copied().flatten()?;
+        Some(point(
+            text_left + px(70.),
+            bounds.top() + (bounds.size.height / 2.).min(px(13.)),
+        ))
+    };
+    let mut said = Vec::new();
+    for &from in &in_view {
+        for &to in &in_view {
+            if from == to {
+                continue;
+            }
+            press("escape", window, cx);
+            for (row, counted) in [(from, false), (to, true)] {
+                let Some(position) = place(row, &seen) else {
+                    continue;
+                };
+                let before = seen.borrow().len() - 1;
+                button(true, 1, position, window, cx);
+                step(3, cx);
+                button(false, 1, position, window, cx);
+                step(18, cx);
+                if counted {
+                    for line in frames::out_of_place(&seen.borrow(), before) {
+                        said.push(format!("from row {from} to row {to}: {line}"));
+                    }
+                }
+            }
+        }
+    }
+    said
+}
+
+/// Nothing shows for a frame and is gone, as the caret is taken from one
+/// block to another by the pointer: no row out of its place, no caret
+/// where the press was not, nothing told of the caret that is neither
+/// where it was nor where it is. Three things did, one after another
+/// found in what the user saw as "闪一下": the page a row higher for a
+/// frame, on leaving the first block; the caret at the head of the block
+/// pressed for the frame or two before the press was made again on its
+/// editor, and the status bar telling of that place.
+#[gpui_kit::test]
+fn no_frame_is_out_of_place_as_the_caret_goes_from_block_to_block(cx: &mut TestAppContext) {
+    let note = "> 引用的第一行，写得长一些\n> 引用的第二行\n\n# 一份文档的标题写在这里\n\n这是正文的一段，里面有**加粗的几个字**，后面还有一些字。\n\n## 第二个标题也写长一些\n\n- 列表的**第一项**写在这里，有一些字\n- 列表的第二项也写在这里\n\n| 表格的甲列写长 | 表格的乙列写长 |\n| --- | --- |\n| 一行里的一格字 | 一行里的另一格 |\n\n```\n代码的一行，写得长一些\n```\n\n最后的一段，写得长一些，好让人点。\n";
+    let (_scratch, window, workspace) = open_note("frames-between-blocks", note, cx);
+    settle(window, cx);
+    let said = frames_out_of_place_between_rows(px(0.), &workspace, window, cx);
+    assert!(
+        said.is_empty(),
+        "{} frames out of place:\n{}",
+        said.len(),
+        said.join("\n")
+    );
+}
+
+/// The same of a real note, or of a folder's: `FASTTEXT_NOTE=file cargo
+/// test --test live frames_of_a_real_note -- --ignored --nocapture`, at
+/// the top of it and scrolled down by each of `FASTTEXT_SCROLLS` (points,
+/// with commas between).
+#[gpui_kit::test]
+#[ignore]
+fn frames_of_a_real_note(cx: &mut TestAppContext) {
+    let path = std::env::var("FASTTEXT_NOTE").expect("FASTTEXT_NOTE names a file");
+    let note = std::fs::read_to_string(&path).expect("the note is read");
+    let (_scratch, window, workspace) = open_note("frames-real-note", &note, cx);
+    settle(window, cx);
+    let scrolls = std::env::var("FASTTEXT_SCROLLS").unwrap_or_else(|_| "0,330,1100".into());
+    let mut found = 0;
+    for scroll in scrolls.split(',') {
+        let scroll: f32 = scroll
+            .trim()
+            .parse()
+            .expect("FASTTEXT_SCROLLS holds numbers");
+        let said = frames_out_of_place_between_rows(px(scroll), &workspace, window, cx);
+        println!("scrolled {scroll}: {} frames out of place", said.len());
+        for line in said.iter().take(40) {
+            println!("    {line}");
+        }
+        found += said.len();
+    }
+    assert_eq!(found, 0);
 }
