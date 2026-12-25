@@ -5961,3 +5961,144 @@ fn the_page_is_set_by_the_width_its_pane_will_have(cx: &mut TestAppContext) {
     assert_eq!(measured(cx), Workspace::pane_width(window_width, false));
     assert_eq!(measured(cx), window_width);
 }
+
+/// A row of the list of files is dragged as its file: by a slip with its
+/// name inside the window, and out of the window as the file itself, for
+/// another application to take (the user asked to drag one into another
+/// editor). A press that does not move is the row's own as before, and a
+/// document that was never saved has no file to give.
+#[gpui_kit::test]
+fn a_row_of_the_files_is_dragged_as_its_file(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        px,
+    };
+
+    let scratch = Scratch::new("drag-out");
+    let (window, workspace) = open_workspace(cx);
+    for note in ["甲.md", "乙.md"] {
+        let path = scratch.file(note, note);
+        open(&path, &workspace, window, cx);
+    }
+    dispatch(fasttext::actions::NewDocument, window, cx);
+    click("sidebar-open-documents", window, cx);
+    // The one never saved shows, and is told by no name here.
+    assert_eq!(open_names(&workspace, cx).1, "");
+
+    let row = |name: &str, cx: &mut TestAppContext| {
+        let id = match name {
+            "" => cx.update(|cx| {
+                let workspace = workspace.read(cx);
+                let mut documents = workspace.open_documents();
+                let unsaved = documents.find(|document| document.read(cx).path().is_none());
+                unsaved.expect("a document never saved").entity_id()
+            }),
+            name => document_id(name, &workspace, cx),
+        };
+        cx.update_window(window, |_, window, _| {
+            window.find(("open-document", id)).bounds()
+        })
+        .unwrap()
+    };
+    let mouse = |event: PlatformInput, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let down = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        )
+    };
+    let held_to = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        )
+    };
+    let up = |position, cx: &mut TestAppContext| {
+        mouse(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        )
+    };
+    // The slips drawn by the pointer: the name, drawn elsewhere than in
+    // its row.
+    let slips = |name: &str, cx: &mut TestAppContext| {
+        let in_row = row(name, cx);
+        cx.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.text() == name && !in_row.contains(&text.bounds().origin))
+                .map(|text| text.bounds())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+
+    // Held and moved: the row's file is in hand, a slip with its name by
+    // the pointer, and the document that was showing shows still.
+    let from = row("甲.md", cx).center();
+    let over_the_page = point(from.x + px(300.), from.y + px(120.));
+    down(from, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    held_to(point(from.x + px(12.), from.y + px(8.)), cx);
+    held_to(over_the_page, cx);
+    assert!(cx.update(|cx| cx.has_active_drag()));
+    let slip = slips("甲.md", cx);
+    assert_eq!(slip.len(), 1, "{slip:?}");
+    let reach = slip[0].origin - over_the_page;
+    assert!(
+        reach.x.abs() < px(80.) && reach.y.abs() < px(40.),
+        "the slip is at {:?}, the pointer at {over_the_page:?}",
+        slip[0]
+    );
+    // Out of the window, where the system takes it, and let go.
+    let outside = point(px(-40.), from.y);
+    held_to(outside, cx);
+    up(outside, cx);
+    settle(window, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    assert!(slips("甲.md", cx).is_empty());
+    // Nothing was pressed: the document showing is the one that was, and
+    // every file is where it was.
+    assert_eq!(open_names(&workspace, cx).1, "");
+    assert_eq!(open_names(&workspace, cx).0, ["甲.md", "乙.md", ""]);
+
+    // A press that does not move is the row's own: it shows its document.
+    let from = row("乙.md", cx).center();
+    down(from, cx);
+    up(from, cx);
+    settle(window, cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    assert_eq!(open_names(&workspace, cx).1, "乙.md");
+
+    // A document that was never saved has no file to be dragged as.
+    let from = row("", cx).center();
+    down(from, cx);
+    held_to(point(from.x + px(12.), from.y + px(8.)), cx);
+    held_to(point(from.x + px(300.), from.y + px(120.)), cx);
+    assert!(!cx.update(|cx| cx.has_active_drag()));
+    up(point(from.x + px(300.), from.y + px(120.)), cx);
+    settle(window, cx);
+}

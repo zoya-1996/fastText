@@ -40,7 +40,10 @@
 //! `--restart-of DIR` with `--frames` starts as the app does when it comes
 //! back to what was open, by a copy of the settings and of the list of
 //! documents kept in DIR (the folder of the app's own, which is left
-//! alone), and writes the frames from the very first.
+//! alone), and writes the frames from the very first; `--drag-file` (with
+//! `--sidebar open --no-folder`) holds the mouse on the row of the document
+//! in the list of files and drags it across the window, for the picture of
+//! what the pointer carries.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -159,6 +162,9 @@ struct Options {
     /// The folder whose settings and documents the tool starts with, as
     /// the app starting again.
     restart_of: Option<PathBuf>,
+    /// Whether the row of the document in the list of files is held and
+    /// dragged across the window.
+    drag_file: bool,
     /// Play the startup animation and take the picture this many
     /// milliseconds into it.
     startup: Option<u64>,
@@ -228,6 +234,7 @@ fn parse_options() -> Options {
         presses: Vec::new(),
         frames: None,
         restart_of: None,
+        drag_file: false,
         startup: None,
         startup_image: None,
         startup_seconds: None,
@@ -348,6 +355,7 @@ fn parse_options() -> Options {
             "--press" => options.presses.push(value()),
             "--frames" => options.frames = Some(value().into()),
             "--restart-of" => options.restart_of = Some(value().into()),
+            "--drag-file" => options.drag_file = true,
             "--first-frame" => options.first_frame = true,
             "--first-frame-after-read" => {
                 options.first_frame = true;
@@ -954,6 +962,47 @@ fn main() {
     // animations run on this clock, and none of them lasts this long.
     cx.advance_clock(Duration::from_secs(4));
     settle(&mut cx);
+
+    if options.drag_file {
+        let bounds = cx
+            .update_window(window, |_, window, cx| {
+                let id = workspace.read(cx).active_document().entity_id();
+                window
+                    .try_find(("open-document", id))
+                    .map(|row| row.bounds())
+            })
+            .expect("the window updates")
+            .expect("--drag-file needs the list of files in view");
+        let from = point(bounds.left() + px(40.), bounds.center().y);
+        let events = [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(from.x + px(14.), from.y + px(9.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(from.x + px(230.), from.y + px(70.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+        ];
+        for event in events {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .expect("the window updates");
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("the window renders");
+        }
+    }
 
     if let Some(folder) = &options.frames {
         write_frames_of_presses(&mut cx, window, &workspace, folder, &options);

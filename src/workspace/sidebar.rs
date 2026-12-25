@@ -898,6 +898,16 @@ impl Workspace {
                                                     )
                                                 }),
                                         )
+                                        // Out of the window, into another
+                                        // application, as from the file manager.
+                                        .map(|this| {
+                                            crate::ui::drags_out(
+                                                this,
+                                                path.clone(),
+                                                is_folder,
+                                                item.label.clone(),
+                                            )
+                                        })
                                         .on_click({
                                             let (workspace, path) =
                                                 (workspace.clone(), path.clone());

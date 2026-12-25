@@ -2,7 +2,7 @@
 //! put away, in the order they came into the list.
 
 use super::*;
-use crate::ui::{row_close, unsaved_dot};
+use crate::ui::{drags_out, row_close, unsaved_dot};
 use crate::workspace::{
     Leave,
     chrome::{whole_name, with_gone},
@@ -119,11 +119,17 @@ impl Workspace {
             if open.of_folder {
                 continue;
             }
-            let (title, is_dirty, whole, is_gone) = {
+            let (title, is_dirty, whole, is_gone, file) = {
                 let document = open.document.read(cx);
                 let title = document.title();
                 let whole = with_gone(whole_name(&title, document.path()), document.gone());
-                (title, document.is_dirty(), whole, document.is_gone())
+                // What the row can be dragged out as: its file, where it
+                // has one that is there.
+                let file = document
+                    .path()
+                    .filter(|_| !document.is_gone())
+                    .map(|path| path.to_path_buf());
+                (title, document.is_dirty(), whole, document.is_gone(), file)
             };
             let field = rename_field
                 .take_if(|(renamed, _)| renamed == &open.document)
@@ -132,6 +138,7 @@ impl Workspace {
             let document = open.document.clone();
             let (close_target, menu_target) = (document.clone(), document.clone());
             let id = document.entity_id();
+            let dragged_as = title.clone();
             let name = field.unwrap_or_else(|| {
                 div()
                     .id(("open-document-name", id))
@@ -158,6 +165,11 @@ impl Workspace {
                 .when(ix == self.active, |this| {
                     this.bg(cx.theme().sidebar_accent)
                         .text_color(cx.theme().sidebar_accent_foreground)
+                })
+                // Out of the window, into another application; not while
+                // its name is being written.
+                .when_some(file.filter(|_| !renaming_here), |this, file| {
+                    drags_out(this, file, false, dragged_as)
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if renaming_here {
@@ -219,6 +231,9 @@ impl Workspace {
                     remove,
                     cx,
                 )
+                .when_some(shelved.path.clone(), |this, file| {
+                    drags_out(this, file, false, shelved.name.clone())
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_shelved(place, window, cx);
                 }));
