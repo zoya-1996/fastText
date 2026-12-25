@@ -441,7 +441,7 @@ impl Workspace {
                 ViewMode::Live => self
                     .active_live()
                     .read(cx)
-                    .caret_offset(cx)
+                    .caret_shown(cx)
                     .map(|offset| editor.text().offset_to_position(offset)),
                 ViewMode::Editor | ViewMode::Split => Some(editor.cursor_position()),
             };

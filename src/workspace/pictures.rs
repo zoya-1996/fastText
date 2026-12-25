@@ -351,15 +351,17 @@ impl Workspace {
     /// one on this machine: from the folder of the document where the link
     /// says so. Whether the file is there is not looked at.
     pub fn linked_file_at_caret(&self, cx: &App) -> Option<PathBuf> {
-        let editor = match self.view_mode {
-            super::ViewMode::Live => self.active_live().read(cx).region_editor().cloned(),
+        let (text, caret) = match self.view_mode {
+            // As the source has it: the block that is open may show a
+            // link without its address.
+            super::ViewMode::Live => self.active_live().read(cx).written_at_caret(cx),
             super::ViewMode::Editor | super::ViewMode::Split => {
-                Some(self.active_document().read(cx).editor().clone())
+                let editor = self.active_document().read(cx).editor().read(cx);
+                Some((editor.value().to_string(), editor.cursor()))
             }
             super::ViewMode::Preview => None,
         }?;
-        let editor = editor.read(cx);
-        let address = markdown::link_target_at(&editor.value(), editor.cursor())?;
+        let address = markdown::link_target_at(&text, caret)?;
         crate::preview::local_path(&address, self.active_document().read(cx).base_dir())
     }
 

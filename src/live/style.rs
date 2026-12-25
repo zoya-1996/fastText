@@ -60,9 +60,14 @@ pub(super) struct SourceStyle {
     pub(super) line_height: f32,
     pub(super) weight: FontWeight,
     pub(super) monospace: bool,
-    /// Whether Markdown syntax is highlighted. Highlighting sets emphasis
-    /// in bold and italics, which run wider than plain text.
+    /// Whether the editor highlights the syntax of Markdown itself, as it
+    /// does for code. Anything else is set by what its inline elements
+    /// are, see [`marks`]: the editor's own reading of the text would be
+    /// of what it shows, which is not the source.
     pub(super) highlighted: bool,
+    /// Whether the text is set in the quieter color, as the renderer sets
+    /// a heading of the last level.
+    pub(super) muted: bool,
     /// Space above and below the source.
     pub(super) padding: (Pixels, Pixels),
 }
@@ -102,6 +107,7 @@ impl SourceStyle {
             // The cell is sized by its text set plainly; the editor over
             // it has to wrap where that does.
             highlighted: false,
+            muted: false,
             padding: (px(0.), px(0.)),
         }
     }
@@ -119,7 +125,8 @@ impl SourceStyle {
                     line_height: preview::HEADING_LINE_HEIGHT,
                     weight: FontWeight::SEMIBOLD,
                     monospace: false,
-                    highlighted: true,
+                    highlighted: false,
+                    muted: level >= 6,
                     padding: (top, bottom.max(gap * 0.5)),
                 }
             }
@@ -129,6 +136,7 @@ impl SourceStyle {
                 weight: FontWeight::NORMAL,
                 monospace: true,
                 highlighted: true,
+                muted: false,
                 padding: (px(0.), gap),
             },
             SourceKind::Prose => Self {
@@ -136,7 +144,8 @@ impl SourceStyle {
                 line_height: preview::line_height(options.spacing),
                 weight: FontWeight::NORMAL,
                 monospace: false,
-                highlighted: true,
+                highlighted: false,
+                muted: false,
                 padding: (px(0.), gap),
             },
         }

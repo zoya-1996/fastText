@@ -32,9 +32,17 @@
 //! move; `--startup-frames DIR` plays the startup animation and writes
 //! each frame of it into the folder as `0000.bmp` and on, `--fps` of them a
 //! second, until a moment after it has cleared (the frames of a video
-//! made of it).
+//! made of it); `--press TEXT` (as often as wanted) presses the mouse at
+//! the head of that text, one after another, and `--frames DIR` writes
+//! every frame the window draws meanwhile into the folder, those that
+//! differ from the frame before them: what shows for one frame between a
+//! press and the picture at rest, which no other picture of this tool has;
+//! `--restart-of DIR` with `--frames` starts as the app does when it comes
+//! back to what was open, by a copy of the settings and of the list of
+//! documents kept in DIR (the folder of the app's own, which is left
+//! alone), and writes the frames from the very first.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use fasttext::{
     ai,
@@ -139,6 +147,18 @@ struct Options {
     select_all: bool,
     /// Make the window the active one.
     active: bool,
+    /// The picture is of the first frame drawn, before the file asked for
+    /// has been read: what the window shows as it comes up.
+    first_frame: bool,
+    /// With `first_frame`: the file has been read by then.
+    read_first: bool,
+    /// Texts to press the mouse on, one after another.
+    presses: Vec<String>,
+    /// Where every frame drawn while they are pressed is written.
+    frames: Option<PathBuf>,
+    /// The folder whose settings and documents the tool starts with, as
+    /// the app starting again.
+    restart_of: Option<PathBuf>,
     /// Play the startup animation and take the picture this many
     /// milliseconds into it.
     startup: Option<u64>,
@@ -203,6 +223,11 @@ fn parse_options() -> Options {
         feishu_menu: false,
         select_all: false,
         active: false,
+        first_frame: false,
+        read_first: false,
+        presses: Vec::new(),
+        frames: None,
+        restart_of: None,
         startup: None,
         startup_image: None,
         startup_seconds: None,
@@ -320,6 +345,14 @@ fn parse_options() -> Options {
             }
             "--picture-width" => options.pick_picture = Some(value().parse().ok()),
             "--active" => options.active = true,
+            "--press" => options.presses.push(value()),
+            "--frames" => options.frames = Some(value().into()),
+            "--restart-of" => options.restart_of = Some(value().into()),
+            "--first-frame" => options.first_frame = true,
+            "--first-frame-after-read" => {
+                options.first_frame = true;
+                options.read_first = true;
+            }
             "--startup" => options.startup = value().parse().ok(),
             "--startup-image" => options.startup_image = Some(value().into()),
             "--startup-seconds" => options.startup_seconds = value().parse().ok(),
@@ -409,12 +442,30 @@ fn main() {
     }
     .save();
 
+    if let Some(kept) = &options.restart_of {
+        // Over what was just written: the settings the app was left with,
+        // and what was open in it.
+        for name in ["settings.json", "session.json"] {
+            std::fs::copy(kept.join(name), settings_directory.join(name))
+                .unwrap_or_else(|error| panic!("--restart-of holds {name}: {error}"));
+        }
+    }
+
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(gpui_kit::assets::AllAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(fasttext::init);
+    if options.restart_of.is_some() {
+        let folder = options
+            .frames
+            .clone()
+            .expect("--restart-of goes with --frames");
+        write_frames_of_a_start(&mut cx, &folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
+    }
     let mode = if options.dark {
         ThemeMode::Dark
     } else {
@@ -442,6 +493,8 @@ fn main() {
                 |window, cx| {
                     let workspace = cx.new(|cx| Workspace::new(window, cx));
                     workspace.update(cx, |workspace, cx| {
+                        // As the app does when it is started for a file.
+                        workspace.wait_for_documents(window, cx);
                         workspace.open_paths(tabs, window, cx);
                         if of_folder {
                             workspace.open_file_of_folder(source, window, cx);
@@ -458,6 +511,23 @@ fn main() {
     if options.active {
         cx.update_window(window, |_, window, _| window.activate_window())
             .expect("the window updates");
+    }
+
+    if options.first_frame {
+        if options.read_first {
+            // The file is read before anything is drawn, as a file read in
+            // no time is when the app starts.
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+        let image = cx
+            .capture_screenshot(window)
+            .expect("offscreen rendering is available");
+        image.save(&options.output).expect("the image is written");
+        _ = std::fs::remove_dir_all(settings_directory);
+        println!("{} (the first frame)", options.output.display());
+        return;
     }
 
     // Reading the file, parsing, highlighting and image decoding all finish
@@ -885,6 +955,12 @@ fn main() {
     cx.advance_clock(Duration::from_secs(4));
     settle(&mut cx);
 
+    if let Some(folder) = &options.frames {
+        write_frames_of_presses(&mut cx, window, &workspace, folder, &options);
+        _ = std::fs::remove_dir_all(settings_directory);
+        return;
+    }
+
     if let Some(moment) = options.startup {
         cx.update_window(window, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -969,4 +1045,246 @@ fn write_startup_frames(
         cx.run_until_parked();
     }
     println!("{count} frames in {}", folder.display());
+}
+
+/// The frames a window drew, those that differ from the one before them
+/// kept as pictures.
+struct Frames {
+    folder: PathBuf,
+    last: Option<image::RgbaImage>,
+    drawn: usize,
+    kept: usize,
+    /// What was being done when the frames now drawn were.
+    doing: String,
+}
+
+impl Frames {
+    fn take(&mut self, image: image::RgbaImage) {
+        self.drawn += 1;
+        if self.last.as_ref().map(|last| last.as_raw()) == Some(image.as_raw()) {
+            return;
+        }
+        let name = format!("{:04}-frame{:04}-{}.png", self.kept, self.drawn, self.doing);
+        image
+            .save(self.folder.join(&name))
+            .expect("the frame is written");
+        println!("{name}");
+        self.kept += 1;
+        self.last = Some(image);
+    }
+}
+
+/// Presses the mouse at the head of each text `--press` named, as a hand
+/// does: down, a few frames, up, and the frames until all is at rest.
+/// Every frame the window draws meanwhile is looked at, and written into
+/// `folder` where it differs from the frame before.
+fn write_frames_of_presses(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames is made");
+    let frames = Rc::new(RefCell::new(Frames {
+        folder: folder.to_path_buf(),
+        last: None,
+        drawn: 0,
+        kept: 0,
+        doing: "at-rest".into(),
+    }));
+    cx.update_window(window, |_, _, cx| {
+        let frames = frames.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.watch_frames(
+                move |window, _| {
+                    // The frame before this one: this one is not whole yet.
+                    if let Ok(image) = window.render_to_image() {
+                        frames.borrow_mut().take(image);
+                    }
+                },
+                cx,
+            );
+        });
+    })
+    .expect("the window updates");
+    let frame = |cx: &mut HeadlessAppContext| {
+        cx.advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+    };
+    for _ in 0..3 {
+        frame(cx);
+    }
+    for (ix, needle) in options.presses.iter().enumerate() {
+        // `TEXT@N` presses N points into the text, not at its head.
+        let (needle, into) = match needle.rsplit_once('@') {
+            Some((needle, into)) if into.parse::<f32>().is_ok() => {
+                (needle.to_string(), into.parse::<f32>().unwrap())
+            }
+            _ => (needle.clone(), 3.),
+        };
+        let needle = &needle;
+        let found = cx
+            .update_window(window, |_, window, cx| {
+                let drawn = gpui_kit::base::test_support::texts(window);
+                if let Some(text) = drawn
+                    .iter()
+                    .find(|text| text.visible() && text.text().contains(needle.as_str()))
+                {
+                    return Some(text.bounds());
+                }
+                // In the block that is open.
+                let live = workspace.read(cx).active_live().read(cx);
+                let editor = live.region_editor()?.read(cx);
+                let value = editor.value();
+                let at = value.find(needle.as_str())?;
+                let letter = value[at..].chars().next()?;
+                editor.range_to_bounds(&(at..at + letter.len_utf8()))
+            })
+            .expect("the window updates");
+        let bounds = found.unwrap_or_else(|| panic!("--press names text in view: {needle}"));
+        let position = point(
+            bounds.left() + px(into),
+            bounds.top() + (bounds.size.height / 2.).min(px(13.)),
+        );
+        // The pointer comes to it first, as it does under a hand.
+        let moves = |held: bool, to: Point<Pixels>, cx: &mut HeadlessAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: to,
+                        pressed_button: held.then_some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("the window updates");
+        };
+        frames.borrow_mut().doing = format!("press{}-comes", ix + 1);
+        for step in (0..4).rev() {
+            moves(
+                false,
+                point(
+                    position.x + px(step as f32 * 9.),
+                    position.y - px(step as f32 * 14.),
+                ),
+                cx,
+            );
+            frame(cx);
+        }
+        for (pressed, frames_after) in [(true, 5), (false, 45)] {
+            frames.borrow_mut().doing =
+                format!("press{}-{}", ix + 1, if pressed { "down" } else { "up" });
+            if !pressed {
+                // A hand is not still while it holds the button.
+                moves(true, point(position.x + px(1.), position.y + px(1.)), cx);
+            }
+            cx.update_window(window, |_, window, cx| {
+                let event = if pressed {
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    })
+                } else {
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    })
+                };
+                window.dispatch_event(event, cx);
+            })
+            .expect("the window updates");
+            for _ in 0..frames_after {
+                frame(cx);
+            }
+        }
+    }
+    // The last frame is taken when the next is drawn.
+    frames.borrow_mut().doing = "end".into();
+    frame(cx);
+    let frames = frames.borrow();
+    println!(
+        "{} frames drawn, {} of them unlike the one before, in {}",
+        frames.drawn,
+        frames.kept,
+        folder.display()
+    );
+}
+
+/// Starts a window as the app does, with nothing named to open, and
+/// writes every frame it draws from the first, where it differs from the
+/// frame before.
+fn write_frames_of_a_start(
+    cx: &mut HeadlessAppContext,
+    folder: &std::path::Path,
+    options: &Options,
+) {
+    std::fs::create_dir_all(folder).expect("the folder for the frames is made");
+    let frames = Rc::new(RefCell::new(Frames {
+        folder: folder.to_path_buf(),
+        last: None,
+        drawn: 0,
+        kept: 0,
+        doing: "start".into(),
+    }));
+    let (width, height) = options.size;
+    let active = options.active;
+    let (window, _workspace) = cx
+        .update(|cx| {
+            let frames = frames.clone();
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    if active {
+                        window.activate_window();
+                    }
+                    fasttext::theme::follow_system(window, cx);
+                    let workspace = cx.new(|cx| Workspace::new(window, cx));
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.watch_frames(
+                            move |window, _| {
+                                // The frame before this one.
+                                if let Ok(image) = window.render_to_image() {
+                                    frames.borrow_mut().take(image);
+                                }
+                            },
+                            cx,
+                        );
+                        workspace.open_paths(Vec::new(), window, cx);
+                    });
+                    workspace
+                },
+            )
+        })
+        .expect("the window opens");
+    for _ in 0..100 {
+        cx.advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("the window renders");
+    }
+    let frames = frames.borrow();
+    println!(
+        "{} frames drawn, {} of them unlike the one before, in {}",
+        frames.drawn,
+        frames.kept,
+        folder.display()
+    );
 }

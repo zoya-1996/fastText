@@ -76,7 +76,9 @@ impl LiveEditor {
         if !editor.focus_handle(cx).is_focused(window) || !editor.selected_range().is_empty() {
             return None;
         }
-        let link = markdown::link_at(&editor.value(), editor.cursor())?;
+        // In the source: a link the editor shows without its address is
+        // a link all the same.
+        let link = markdown::link_at(&region.written(cx).0, region.caret(cx))?;
         self.address_of(&link.leads_to)
     }
 
@@ -104,26 +106,26 @@ impl LiveEditor {
     /// Once a press on a link has opened its block and come up: puts the
     /// caret in that link, where the press left it outside of it.
     ///
-    /// The press is repeated on the source where it was made on the
-    /// rendered text, and the source is wider by its marks: the `[` of the
-    /// link, and the `**` and backticks before it on the line, push the
-    /// link to the right, so the caret lands short of it. A press on a link
-    /// is for that link, and the card under it says how to open it.
+    /// The press is repeated on the editor where it was made on the
+    /// rendered text, and the two are not set alike to the last point: a
+    /// span of code before the link on its line is narrower drawn than
+    /// written in, and in a cell of a table the marks before the link
+    /// push it to the right, so the caret may land short of it. A press on
+    /// a link is for that link, and the card under it says how to open it.
     pub(super) fn enter_pressed_link(&mut self, cx: &mut Context<Self>) {
         let Some(address) = self.pressed_link.take() else {
             return;
         };
-        let Some(editor) = self.region.as_ref().map(|region| region.editor.clone()) else {
+        let Some(region) = self.region.as_ref() else {
             return;
         };
-        let (text, caret) = {
-            let editor = editor.read(cx);
-            if !editor.selected_range().is_empty() {
-                // A drag that started on a link selected something.
-                return;
-            }
-            (editor.value(), editor.cursor())
-        };
+        if !region.editor.read(cx).selected_range().is_empty() {
+            // A drag that started on a link selected something.
+            return;
+        }
+        // As the source has them: the editor may show the link without
+        // its bracket and its address.
+        let (text, caret) = (region.written(cx).0, region.caret(cx));
         let leads_there = |link: &markdown::LinkAt| {
             self.address_of(&link.leads_to).as_deref() == Some(address.as_ref())
         };
@@ -151,7 +153,14 @@ impl LiveEditor {
         // Into its text, past the bracket it opens with.
         let opens_with_bracket = text[link.range.clone()].starts_with(['[', '<']);
         let into = link.range.start + usize::from(opens_with_bracket);
-        editor.update(cx, |editor, cx| editor.set_selected_range(into..into, cx));
+        // Where the editor has that place: its marks come out with any
+        // others, once the press has settled.
+        let into = region.shown_offset(into, cx);
+        region
+            .editor
+            .update(cx, |editor, cx| editor.set_selected_range(into..into, cx));
+        // It is the press that put the caret there.
+        self.press_left_the_caret_here(cx);
         cx.notify();
     }
 

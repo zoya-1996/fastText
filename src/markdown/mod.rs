@@ -7,6 +7,7 @@ mod blank;
 mod blocks;
 mod format;
 mod history;
+mod inline;
 mod link;
 mod merge;
 mod outline;
@@ -31,6 +32,7 @@ pub use format::{
     toggle_line_prefix, toggle_tag, toggle_wrap, wrap_link,
 };
 pub use history::{Change, History};
+pub use inline::{Concealed, Inline, InlineKind, InlineSpan, inline_spans, mark_color};
 pub use link::{LinkAt, LinkTarget, link_at, links_in};
 pub use merge::{Conflict, Merged, Prefer, edit_between, merge, merge_within_lines};
 pub use outline::{
@@ -38,9 +40,9 @@ pub use outline::{
 };
 pub use picture::{FoundPicture, PictureBlock, find_pictures, rewrite_pictures};
 pub use region::{
-    SourceKind, blank_line_at_end, blank_line_start, blank_lines_at_end, completed_above,
-    extra_blank_lines_before, item_begun_at, opens_with_marker, settle, settle_keeping_room,
-    source_kind, trim_blank_lines,
+    HeadingLead, SourceKind, blank_line_at_end, blank_line_start, blank_lines_at_end,
+    completed_above, extra_blank_lines_before, heading_lead, item_begun_at, opens_with_marker,
+    settle, settle_keeping_room, source_kind, trim_blank_lines,
 };
 pub use scan::{for_parser, is_nested_too_deeply, paragraph_at, split_frontmatter};
 pub use search::{LineMatch, find_lines};

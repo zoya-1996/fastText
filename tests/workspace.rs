@@ -5760,3 +5760,204 @@ fn documents_whose_folder_is_gone_for_a_while_stay_open(cx: &mut TestAppContext)
     assert_eq!(listed(cx), before);
     assert!(!is_gone(cx));
 }
+
+/// Two presses on a letter select the word that letter is of, in the
+/// source as in the live view. The editor by itself took the word after
+/// the place between letters nearest to the press: the right half of the
+/// last letter of a word selected what followed the word, and the last
+/// letter of a line selected nothing.
+#[gpui_kit::test]
+fn two_presses_in_the_source_select_the_word_of_the_letter_pressed(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, point,
+    };
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    type_text("## 二、背景 alpha beta", window, cx);
+    let editor = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .active_document()
+            .read(cx)
+            .editor()
+            .clone()
+    });
+    let source = "## 二、背景 alpha beta";
+    // Where a letter of the source is drawn, the first it has of `text`.
+    let drawn = |text: &str, cx: &mut TestAppContext| {
+        let start = source.find(text).expect("the text is written");
+        cx.update(|cx| {
+            editor
+                .read(cx)
+                .range_to_bounds(&(start..start + text.len()))
+        })
+        .expect("the letter is laid out")
+    };
+    let press_twice = |position: Point<Pixels>, cx: &mut TestAppContext| {
+        for click_count in [1, 2] {
+            for down in [true, false] {
+                cx.update_window(window, |_, window, cx| {
+                    let event = match down {
+                        true => PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                            first_mouse: false,
+                        }),
+                        false => PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                        }),
+                    };
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+        }
+        cx.update(|cx| editor.read(cx).selected_text().to_string())
+    };
+
+    // The right half of a letter: that letter's word, not the one after.
+    let first = drawn("二", cx);
+    let right = point(first.right() - px(2.), first.center().y);
+    assert_eq!(press_twice(right, cx), "二");
+    let left = point(first.left() + px(2.), first.center().y);
+    assert_eq!(press_twice(left, cx), "二");
+    // The last letter of a word of several, on either half.
+    let last = drawn("a ", cx);
+    let last = gpui_kit::Bounds::new(
+        last.origin,
+        gpui_kit::size(last.size.width / 2., last.size.height),
+    );
+    assert_eq!(
+        press_twice(point(last.right() - px(1.), last.center().y), cx),
+        "alpha"
+    );
+    // The last letter of the line.
+    let end = source.len();
+    let last = cx
+        .update(|cx| editor.read(cx).range_to_bounds(&(end - 1..end)))
+        .expect("the letter is laid out");
+    for x in [last.right() - px(2.), last.left() + px(2.)] {
+        assert_eq!(press_twice(point(x, last.center().y), cx), "beta");
+    }
+    assert_eq!(text(&workspace, cx), source);
+}
+
+/// A window starts on an empty document, and what was open last time was
+/// read only after its first frame: for the frames that took, the empty
+/// document showed, its line open to be written in, and then the documents
+/// that came back took its place. The page flashed at every start.
+#[gpui_kit::test]
+fn what_comes_back_is_not_preceded_by_an_empty_document(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("restart-cover");
+    let file = scratch.file("note.md", "# 标题\n\n正文\n");
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    open(&file, &workspace, window, cx);
+    cx.update_window(window, |_, _, cx| {
+        workspace.update(cx, |workspace, cx| workspace.remember_session(cx));
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(1500));
+    cx.run_until_parked();
+
+    // A window as the app starting, drawn once and no more.
+    let start = |cx: &mut TestAppContext| {
+        let (window, workspace) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| fasttext::workspace::Workspace::new(window, cx))
+            })
+            .expect("the window opens")
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        (window, workspace)
+    };
+    let waits = |workspace: &gpui_kit::Entity<fasttext::workspace::Workspace>,
+                 cx: &mut TestAppContext| {
+        cx.update(|cx| workspace.read(cx).shows_nothing_yet())
+    };
+    let showing = |workspace: &gpui_kit::Entity<fasttext::workspace::Workspace>,
+                   cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let document = workspace.read(cx).active_document().read(cx);
+            document
+                .path()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+    };
+
+    // In its first frame the window has what was open; or, its file not
+    // read by then, it shows nothing. Never the empty document it started
+    // on. (How long the file may take is counted otherwise here than by a
+    // clock, and either may be.)
+    let (again_window, again) = start(cx);
+    let back = showing(&again, cx).as_deref() == Some("note.md");
+    assert!(
+        back || (waits(&again, cx) && has("startup-cover", again_window, cx)),
+        "the window shows {:?}, and waits: {}",
+        showing(&again, cx),
+        waits(&again, cx)
+    );
+    assert_eq!(back, !waits(&again, cx));
+    // Back, with nothing over it.
+    settle(again_window, cx);
+    assert!(!waits(&again, cx));
+    assert!(!has("startup-cover", again_window, cx));
+    assert_eq!(showing(&again, cx).as_deref(), Some("note.md"));
+
+    // A window that waits shows nothing, and not for long: a file that is
+    // slow to come is no reason for a window that shows nothing.
+    cx.update_window(again_window, |_, window, cx| {
+        again.update(cx, |workspace, cx| workspace.wait_for_documents(window, cx));
+    })
+    .unwrap();
+    cx.update_window(again_window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(has("startup-cover", again_window, cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(again_window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(!waits(&again, cx));
+    assert!(!has("startup-cover", again_window, cx));
+
+    // With nothing to bring back there is nothing to wait for: the empty
+    // document is there to be written in from the first frame.
+    cx.update_window(again_window, |_, _, cx| {
+        again.update(cx, |workspace, cx| {
+            workspace.set_restore_documents(false, cx);
+        });
+    })
+    .unwrap();
+    let (fresh_window, fresh) = start(cx);
+    assert!(!waits(&fresh, cx));
+    assert!(!has("startup-cover", fresh_window, cx));
+}
+
+/// The page is set in the middle of its pane, and how wide the pane is was
+/// known only once it had been laid out: the first frame set the text by a
+/// width of nothing, from edge to edge, and the second in its column. The
+/// window says beforehand how wide the pane is going to be, and is right.
+#[gpui_kit::test]
+fn the_page_is_set_by_the_width_its_pane_will_have(cx: &mut TestAppContext) {
+    use fasttext::workspace::Workspace;
+    let (window, workspace) = open_workspace_in(ViewMode::Live, cx);
+    let window_width = cx
+        .update_window(window, |_, window, _| window.viewport_size().width)
+        .unwrap();
+    let measured = |cx: &mut TestAppContext| cx.update(|cx| workspace.read(cx).page_pane_width());
+    // Beside the sidebar.
+    assert!(cx.update(|cx| workspace.read(cx).sidebar_tab().is_some()));
+    assert_eq!(measured(cx), Workspace::pane_width(window_width, true));
+    assert!(measured(cx) < window_width);
+    // And with the sidebar put away.
+    dispatch(ToggleSidebar, window, cx);
+    assert!(!cx.update(|cx| workspace.read(cx).sidebar_tab().is_some()));
+    assert_eq!(measured(cx), Workspace::pane_width(window_width, false));
+    assert_eq!(measured(cx), window_width);
+}

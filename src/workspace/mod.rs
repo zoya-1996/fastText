@@ -83,6 +83,11 @@ pub use search::{FileMatches, SearchResults};
 /// command asked for in the live view.
 const FIND_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// What looks at every frame of a window, see `Workspace::watch_frames`.
+type FrameWatch = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// How wide the sidebar is until it is dragged.
+const SIDEBAR_WIDTH: Pixels = px(240.);
 const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.;
 const DEFAULT_PREVIEW_FONT_SIZE: f32 = 16.;
 /// How strongly a wallpaper may show: never so faintly that it seems to be
@@ -257,6 +262,16 @@ pub struct Workspace {
     /// The startup animation, while it plays.
     splash: Option<Entity<Splash>>,
     _splash: Option<Subscription>,
+    /// Set while the documents the app starts with are being read: what
+    /// was open when it was last used, or the files it was started for.
+    /// Until they are here the window shows nothing, see `session`.
+    coming_back: bool,
+    /// Set while the window, which is starting, shows nothing but its own
+    /// ground: see `veil`.
+    veiled: bool,
+    /// Called as every frame of the window is painted, where a test asked
+    /// to look at each: see `watch_frames`.
+    frame_watch: Option<FrameWatch>,
     /// Set once the user agreed to lose or save their changes, so the window
     /// closes without asking again.
     closing: bool,
@@ -394,6 +409,9 @@ impl Workspace {
             startup_image: settings.startup_animation_image.map(Arc::from),
             splash: None,
             _splash: None,
+            coming_back: false,
+            veiled: false,
+            frame_watch: None,
             closing: false,
             settling: false,
             renaming: None,
@@ -421,6 +439,11 @@ impl Workspace {
             // Brought back as it was left, not as a folder opened now is.
             this.sidebar.tab = settings.sidebar_tab;
         }
+        // How wide the pane of the page is going to be, which is known
+        // only once it is laid out: the page is set in the middle of it,
+        // and set by a width of nothing its first frame ran from edge to
+        // edge and the second stood in its column.
+        this.preview_width = Self::pane_width(window.viewport_size().width, this.sidebar.visible);
         this.restore_session(window, cx);
         if this.body_font != BodyFont::Default {
             this.apply_body_font(cx);
@@ -796,6 +819,38 @@ impl Workspace {
 
     pub fn view_mode(&self) -> ViewMode {
         self.view_mode
+    }
+
+    /// Has `look` called as each frame of the window is painted, once
+    /// all of the window but what is drawn over it has been.
+    ///
+    /// For tests. What flashes does so for one frame, between the frame
+    /// before a press and the one a test sees once everything has come to
+    /// rest: the window is drawn whenever something changed, not only
+    /// when a test asks for a frame, and what those frames held is not to
+    /// be had afterwards. A test that looks at every frame can say that
+    /// nothing was out of place in any of them.
+    pub fn watch_frames(
+        &mut self,
+        look: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.frame_watch = Some(Rc::new(look));
+        cx.notify();
+    }
+
+    /// How wide the pane of the page is in a window `window_width` wide,
+    /// before either side of it has been dragged: all of it but the
+    /// sidebar, where that shows. What the page is set by until its pane
+    /// has been laid out and measured.
+    pub fn pane_width(window_width: Pixels, sidebar_shows: bool) -> Pixels {
+        let sidebar = if sidebar_shows { SIDEBAR_WIDTH } else { px(0.) };
+        (window_width - sidebar).max(px(0.))
+    }
+
+    /// How wide the pane of the page is, as it was last measured.
+    pub fn page_pane_width(&self) -> Pixels {
+        self.preview_width
     }
 
     fn preview_options(&self) -> PreviewOptions {

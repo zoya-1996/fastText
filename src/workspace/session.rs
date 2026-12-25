@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,15 @@ const FILE_NAME: &str = "session.json";
 
 /// How long after a change the open documents are written down.
 const REMEMBER_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the window waits, as it is made, for the files of what was
+/// open last time: read in that time, they are in its first frame. A
+/// drive that answers takes a fraction of this.
+const BACK_AT_ONCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The longest the window shows nothing while files that took longer are
+/// read: after this it shows what it has.
+const COMES_BACK_WITHIN: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// A document that was open.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +189,18 @@ impl Workspace {
     /// Opens again what was open when the app was last used, where that
     /// was asked for. The files are read off the main thread, and the
     /// documents come in the order they had.
+    ///
+    /// They are waited for here, for [`BACK_AT_ONCE`] at most, so that the
+    /// first frame the window draws has them. A window starts on an empty
+    /// document, ready to be written in, and files that are a few
+    /// thousand letters are read in less than a frame takes: read only
+    /// after that frame, they came into a window that had shown the empty
+    /// document first, its name in the title bar and its line open with
+    /// "开始写作…" on it, and the whole page flashed at every start (the
+    /// user saw it once they were starting the app again and again).
+    /// Files that take longer, on a drive that is slow to answer or to be
+    /// fetched by the system first, come when they are read, and until
+    /// then the window shows nothing: see [`Self::wait_for_documents`].
     pub(super) fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.restore_documents {
             return;
@@ -204,9 +226,38 @@ impl Workspace {
                 .collect();
             (session, texts)
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let (session, texts) = read.await;
-            this.update_in(cx, |this, window, cx| {
+        match cx
+            .foreground_executor()
+            .block_with_timeout(BACK_AT_ONCE, read)
+        {
+            Ok((session, texts)) => self.bring_back(session, texts, window, cx),
+            Err(read) => {
+                self.wait_for_documents(window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let (session, texts) = read.await;
+                    this.update_in(cx, |this, window, cx| {
+                        this.bring_back(session, texts, window, cx)
+                    })
+                })
+                .detach_and_log_err(cx);
+            }
+        }
+    }
+
+    /// Opens the documents of `session`, whose files were read as `texts`
+    /// says, each in its place.
+    fn bring_back(
+        &mut self,
+        session: Session,
+        texts: Vec<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = self;
+        // Whatever of it comes back, the wait is over.
+        this.documents_are_here(cx);
+        {
+            {
                 // What the user opened meanwhile is what they want to see.
                 let untouched =
                     this.documents.len() == 1 && this.active_document().read(cx).is_pristine();
@@ -295,9 +346,80 @@ impl Workspace {
                 {
                     this.activate(ix, window, cx);
                 }
+            }
+        }
+    }
+
+    /// Has the window show nothing until the documents it starts with are
+    /// here: [`Self::documents_are_here`] says when.
+    ///
+    /// A window starts on an empty document, ready to be written in, and
+    /// the files are read off the main thread, which takes a frame or a
+    /// few. Until then that empty document was what showed, its name in
+    /// the title bar and its line open with "开始写作…" on it, and then the
+    /// documents that were open took its place: the whole page flashed at
+    /// every start (the user saw it once they were starting the app again
+    /// and again). The window's own ground is all there is to see for
+    /// those frames instead, see [`Self::veil`].
+    pub fn wait_for_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.coming_back = true;
+        self.veil(window, cx);
+    }
+
+    /// Lays the window's own ground over all of it until the documents it
+    /// is waiting for are here ([`Self::unveil_when_ready`]): what shows
+    /// until then would be the empty document it started on.
+    ///
+    /// Not for longer than [`COMES_BACK_WITHIN`]: a file kept on a drive
+    /// that is slow to answer, or one the system has to fetch first, is
+    /// no reason for a window that shows nothing.
+    pub(super) fn veil(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.veiled = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(COMES_BACK_WITHIN).await;
+            this.update(cx, |this, cx| {
+                this.coming_back = false;
+                if std::mem::take(&mut this.veiled) {
+                    cx.notify();
+                }
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// The documents the window was waiting for are here, or will not
+    /// come.
+    pub(super) fn documents_are_here(&mut self, cx: &mut Context<Self>) {
+        self.coming_back = false;
+        self.unveil_when_ready(cx);
+    }
+
+    /// Shows the window, once the documents it was waiting for are here.
+    pub(super) fn unveil_when_ready(&mut self, cx: &mut Context<Self>) {
+        if self.veiled && !self.coming_back {
+            self.veiled = false;
+            cx.notify();
+        }
+    }
+
+    /// Whether the window is starting, and shows nothing yet.
+    pub fn shows_nothing_yet(&self) -> bool {
+        self.veiled
+    }
+
+    /// What lies over the window until then: its own ground, and nothing
+    /// on it to press.
+    pub(super) fn render_wait(&self, cx: &App) -> Option<AnyElement> {
+        self.veiled.then(|| {
+            div()
+                .id("startup-cover")
+                .test_support()
+                .absolute()
+                .inset_0()
+                .bg(cx.theme().background)
+                .occlude()
+                .into_any_element()
+        })
     }
 
     /// Gives the document showing, which was just opened again, the place

@@ -27,6 +27,10 @@ impl BlockSpan {
 /// How far the pointer must be past the open block before a drag leaves it.
 /// A drag that overshoots the end of a line a little still selects text.
 const DRAG_LEAVES_BLOCK: Pixels = px(6.);
+/// How far the pointer must have gone from where it was pressed before the
+/// press is a drag that may leave its block: a hand does not hold still
+/// for a press.
+const DRAG_BEGINS: Pixels = px(4.);
 /// How far the list scrolls for each move of a drag held past its edge, at
 /// most.
 const DRAG_SCROLL_STEP: Pixels = px(40.);
@@ -246,12 +250,32 @@ impl LiveEditor {
         if self.blocks.is_empty() || self.picture_drag.is_some() {
             return;
         }
+        // A press is a drag only once the pointer has gone somewhere.
+        let gone = event.position - self.dragged_from;
+        if self.selected_blocks.is_none() && gone.x.abs().max(gone.y.abs()) < DRAG_BEGINS {
+            return;
+        }
         let y = event.position.y;
         if self.region.is_some() {
             let Some(region) = self.region.as_ref() else {
                 return;
             };
-            let Some(bounds) = self.list.bounds_for_item(region.row) else {
+            // Where the block is. A press that opened it has yet to be
+            // made on its editor, and until then it may not be where it
+            // was pressed: the block that was open before takes another
+            // height as it closes, more by lines where the address of a
+            // link showed in it, and what is below moves by as much. The
+            // pointer, which had not moved, was then found far outside of
+            // the block, and the least move of the hand selected blocks
+            // whole (the user asked why a press sometimes selected all of
+            // a text). Until the press has brought the block back under
+            // the pointer (`take_click`), the block is where it was
+            // pressed.
+            let pressed = self
+                .pending_click
+                .as_ref()
+                .and_then(|click| click.row_bounds);
+            let Some(bounds) = pressed.or_else(|| self.list.bounds_for_item(region.row)) else {
                 return;
             };
             if y >= bounds.top() - DRAG_LEAVES_BLOCK && y < bounds.bottom() + DRAG_LEAVES_BLOCK {

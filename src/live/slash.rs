@@ -244,9 +244,10 @@ impl LiveEditor {
             let (text, caret) = (editor.text(), editor.cursor());
             let line = text.line_start_offset(text.offset_to_position(caret).line as usize);
             let before = text.slice(line..caret).to_string();
-            // After the marker of an item a slash is not what its line
-            // starts with, whether or not the editor holds the marker.
-            let after_marker = region.item.is_some() && line == 0;
+            // After the marker of an item, or the number signs of a
+            // heading, a slash is not what its line starts with, whether
+            // or not the editor holds what is before it.
+            let after_marker = !region.lead().is_empty() && line == 0;
             markdown::slash_query(&before, before.len())
                 .filter(|_| !after_marker)
                 .map(|(typed, query)| {

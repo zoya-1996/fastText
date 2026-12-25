@@ -4,6 +4,7 @@ pub mod actions;
 pub mod ai;
 pub mod backdrop;
 pub mod document;
+pub mod double_press;
 pub mod feishu;
 pub mod keys;
 pub mod live;
@@ -156,6 +157,11 @@ pub fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
         theme::follow_system(window, cx);
         let workspace = cx.new(|cx| Workspace::new(window, cx));
         workspace.update(cx, |workspace, cx| {
+            // Started for a file: the window shows nothing until it is
+            // read, as it does for what was open last time.
+            if paths.iter().any(|path| path.is_file()) {
+                workspace.wait_for_documents(window, cx);
+            }
             workspace.open_paths(paths, window, cx);
             // The window opens once in the life of the app: closing it
             // quits. So this is the app starting.

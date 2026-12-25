@@ -512,6 +512,14 @@ enum RawHtml {
     ToBlankLine,
 }
 
+/// Whether `line`, the first of a block, begins raw HTML, which is kept
+/// as it is written: a tag that makes up the structure of a page, or one
+/// tag alone on its line. A line that goes on after a tag such as
+/// `<mark>` is text with that tag in it.
+pub(crate) fn begins_raw_html(line: &str) -> bool {
+    raw_html(line.trim_end(), true).is_some()
+}
+
 /// Reads `line`, which has nothing before its text, as the beginning of raw
 /// HTML. One tag alone on its line begins it only where the line is not
 /// more of a paragraph, which `alone` says.
