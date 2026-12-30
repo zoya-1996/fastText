@@ -14,6 +14,7 @@
     - 系统要求退出（注销、关机）时不会先问未保存的更改：`terminate.rs` 只实现了 macOS。
     - 界面上写的快捷键提示还是 `⌘`（实际的键在 Windows 上已经是 `Ctrl`，见 `actions.rs` 的 `secondary!`）。
     - 截图工具用的是 Metal，只能在 macOS 上跑。
+  - **Windows 第一次有人运行是 2026-12-30**（用户，CI 打的包）：能启动、能打开文件、即时渲染能显示和编辑。当场发现并修了路径显示成 `\\?\C:\…`（见 `paths.rs`）；修好之后的包有没有再试过，以用户说的为准。
 - 优先级是排版、编辑体验、性能、macOS 原生体验、其他功能。
 - 本地 `.md` 文件就是文档；不引入私有文档格式或 Notebook 数据库。
 - 技术方向：Rust、GPUI（经由 `gpui-kit`）。界面、编辑器和预览都由 GPUI 绘制，**不嵌入 WebView**。
@@ -48,7 +49,7 @@ main.rs ──→ lib.rs（启动、窗口、菜单、Finder 打开文件）
                        （只被 workspace/ 和 settings.rs 使用，自己不依赖别的模块）
 ```
 
-依赖只能向下。`actions.rs`、`settings.rs`、`theme.rs`、`backdrop.rs`、`sky.rs`、`terminate.rs`、`video.rs`、`pictures.rs`、`keys.rs`、`double_press.rs` 是各层都可以用的叶子模块（`backdrop.rs` 用 `video.rs` 给视频取一张静止的画面）。`settings.rs` 记住的枚举（`ViewMode`、`SidebarTab`）定义在它自己里面，`workspace` 重导出，所以设置不依赖工作区。
+依赖只能向下。`actions.rs`、`settings.rs`、`theme.rs`、`backdrop.rs`、`sky.rs`、`terminate.rs`、`video.rs`、`pictures.rs`、`keys.rs`、`double_press.rs`、`paths.rs` 是各层都可以用的叶子模块（`backdrop.rs` 用 `video.rs` 给视频取一张静止的画面）。`settings.rs` 记住的枚举（`ViewMode`、`SidebarTab`）定义在它自己里面，`workspace` 重导出，所以设置不依赖工作区。
 
 | 模块 | 可以做 | 不应做 |
 | --- | --- | --- |
@@ -143,6 +144,7 @@ main.rs ──→ lib.rs（启动、窗口、菜单、Finder 打开文件）
   - 行内代码在即时渲染里是照编辑器的样子画的（2026-12-29，用户的录像：两个列表项之间来回点，一项在一行和两行之间变，整页跟着挪一行）：正文的字体、所在文字的字号、不留白、同一个底色（`preview::written_view_style`、`written_code_shade`；标题里的代码和标题一样大，所以标题各用自己那一级的上下文，`LiveEditor::context_of`）。原因是编辑器一行只有一种字体和字号、字旁边留不了白，只能让渲染器迁就它；渲染成等宽、0.86 倍、带留白时，英文的代码比编辑器里宽两成。所以不要再给即时渲染的行内代码设别的字体、字号或内边距，给了它就又和编辑器对不上；预览里的行内代码（`text_view_style_over`）不受这个约束。`vendor/gpui-base` 里为此改了两处（`vendor/README.md`）：有行内代码的行照编辑器的办法折（`CodeLineBreaks`），和正文一样大又不留白的代码跟整行一起排字（`is_boxed_code`）。改了之后跑 `cargo test --test live code_in_a_line` 和 `what_follows_code`，再关掉底板把一段“全角括号后面紧跟行内代码”的文字收起和打开各截一张逐像素比（无头测试里的字宽是假的，后一处改动只有截图看得出来）。
   - 给带负外边距的元素写 `w_full()`，它不会向两边伸出去，而是整体左移、另一边短一截。即时渲染的编辑器靠负外边距把内边距伸到文字栏外面，见 `live/item.rs` 的 `Written::render`。
   - 渲染器的表格拿不到单元格位置。即时渲染里的表格是自己用 grid 排的（`grid_cols_max_content`），只把单元格内容交给渲染器；没在编辑和正在编辑的表格必须走同一个排版函数，否则打开单元格时表格会变形。
+- 要一个文件“按系统的叫法”的路径（判断两条路径是不是同一个文件、把打开的文档记下来），用 `paths::canonical`，不要直接调 `Path::canonicalize`：它在 Windows 上给的是带 `\\?\` 前缀的“原样路径”（`\\?\C:\Users\…`）。2026-12-30 第一次在 Windows 上运行，标题栏和文件名的提示里显示的就是它，用户问“为什么乱码了”；这种路径里 `/` 也不算分隔符，文档旁边写成 `assets/a.png` 的图片接在它后面会找不到（这一点是照 Windows 的规则推的，没有在真机上看过）。`paths::canonical` 在不需要这个前缀的时候把它去掉（太长的、名字是 `NUL`、`COM1` 这类设备名的、以点或空格结尾的路径仍然留着）。两处各自取的路径要能相等，所以不能一处用它、一处用 `canonicalize`：`cargo test --lib paths::` 里有一个测试扫 `src/`，发现别处直接调就失败。
 - 带 `test_support()` 的元素不要把具体类型写进函数签名：测试用的构建里它是 `Observed<…>`，平常的构建里不是，`cargo build` 过了 `cargo test` 才报错。返回 `AnyElement` 或 `impl IntoElement`，改完结构跑 `cargo test --no-run`。
 - 在引入 `gpui_kit::*` 的模块里写单元测试，要在测试模块里 `use core::prelude::v1::test;`，否则 `#[test]` 会解析成 GPUI 的测试宏。
 - 联网用 `cx.http_client()`（应用启动时装的那一个），在 `cx.background_spawn` 里读。不要为某个功能再引入一个 HTTP 客户端。测试里用 `gpui_kit::http_client::FakeHttpClient` 顶替它，见 `tests/assistant.rs` 的 `Service`。带着密钥的请求不跟随重定向（`RedirectPolicy::NoFollow`，见 `ai/request.rs` 的 `authorized`）：客户端默认会跟，跨主机时也不会去掉 `x-api-key`。

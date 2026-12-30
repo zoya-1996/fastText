@@ -10,6 +10,7 @@ pub mod keys;
 pub mod live;
 pub mod markdown;
 mod menus;
+pub mod paths;
 pub mod pictures;
 pub mod preview;
 pub mod settings;

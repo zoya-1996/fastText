@@ -49,7 +49,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = path.canonicalize().unwrap_or(path);
+        let path = crate::paths::canonical(&path).unwrap_or(path);
         // A file of the list is one of the list's, wherever it is opened
         // from.
         let of_folder = of_folder && !self.is_on_shelf(&path);

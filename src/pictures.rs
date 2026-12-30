@@ -196,8 +196,8 @@ pub fn sample_link(placement: ImagePlacement, beside: &str, chosen: Option<&Path
 pub fn keep_copy(source: &Path, folder: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let same_folder = match (
-        source.parent().map(Path::canonicalize),
-        folder.canonicalize(),
+        source.parent().map(crate::paths::canonical),
+        crate::paths::canonical(folder),
     ) {
         (Some(Ok(from)), Ok(to)) => from == to,
         _ => false,
@@ -262,9 +262,9 @@ pub fn link_to(picture: &Path, document: Option<&Path>) -> String {
             .map(Path::to_path_buf)
             .or_else(|| {
                 // The same folder, named another way: through a link, say.
-                let folder = folder.canonicalize().ok()?;
+                let folder = crate::paths::canonical(folder).ok()?;
                 let name = picture.file_name()?;
-                let whole = picture.parent()?.canonicalize().ok()?.join(name);
+                let whole = crate::paths::canonical(picture.parent()?).ok()?.join(name);
                 whole.strip_prefix(&folder).ok().map(Path::to_path_buf)
             })
     });
@@ -410,7 +410,7 @@ mod tests {
             let folder = std::env::temp_dir().join(format!("fasttext-pictures-{name}"));
             _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder).unwrap();
-            Self(folder.canonicalize().unwrap())
+            Self(crate::paths::canonical(&folder).unwrap())
         }
 
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {

@@ -879,11 +879,11 @@ fn file_to_write(named: &Path) -> PathBuf {
     if path.extension().is_none() {
         path.set_extension("md");
     }
-    if let Ok(existing) = path.canonicalize() {
+    if let Ok(existing) = crate::paths::canonical(&path) {
         return existing;
     }
     match (path.parent(), path.file_name()) {
-        (Some(folder), Some(name)) => match folder.canonicalize() {
+        (Some(folder), Some(name)) => match crate::paths::canonical(folder) {
             Ok(folder) => folder.join(name),
             Err(_) => path,
         },
@@ -897,7 +897,7 @@ fn file_to_write(named: &Path) -> PathBuf {
 fn same_file(one: &Path, other: &Path) -> bool {
     one == other
         || matches!(
-            (one.canonicalize(), other.canonicalize()),
+            (crate::paths::canonical(one), crate::paths::canonical(other)),
             (Ok(one), Ok(other)) if one == other
         )
 }

@@ -1161,8 +1161,8 @@ fn pictures_put_into_a_document_go_where_the_settings_say(cx: &mut TestAppContex
     let scratch = Scratch::new("pictures");
     let note = scratch.file("notes/note.md", "");
     let photo = scratch.file("elsewhere/photo 1.png", "a picture");
-    let folder = |name: &str| scratch.dir().canonicalize().unwrap().join(name);
-    let photo = photo.canonicalize().unwrap();
+    let folder = |name: &str| fasttext::paths::canonical(scratch.dir()).unwrap().join(name);
+    let photo = fasttext::paths::canonical(&photo).unwrap();
     let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
     open(&note, &workspace, window, cx);
     let update = |cx: &mut TestAppContext,
@@ -1281,10 +1281,8 @@ fn pictures_put_into_a_document_go_where_the_settings_say(cx: &mut TestAppContex
     // Several go in one after another, a paragraph each; what is dropped
     // on the window and is a picture goes the same way.
     clear(cx);
-    let second = scratch
-        .file("elsewhere/b.png", "another")
-        .canonicalize()
-        .unwrap();
+    let second =
+        fasttext::paths::canonical(&scratch.file("elsewhere/b.png", "another")).unwrap();
     update(cx, &mut |workspace, window, cx| {
         workspace.set_image_placement(ImagePlacement::BesideDocument, cx);
         workspace.set_image_folder_name("assets", window, cx);
@@ -1329,7 +1327,7 @@ fn a_picture_on_the_clipboard_is_pasted_as_a_picture(cx: &mut TestAppContext) {
     }));
     paste(cx);
     let written = text(&workspace, cx);
-    let assets = scratch.dir().canonicalize().unwrap().join("assets");
+    let assets = fasttext::paths::canonical(scratch.dir()).unwrap().join("assets");
     let kept: Vec<_> = std::fs::read_dir(&assets)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1365,10 +1363,8 @@ fn a_picture_on_the_clipboard_is_pasted_as_a_picture(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, cx| window.press("backspace", cx))
         .unwrap();
     settle(window, cx);
-    let photo = scratch
-        .file("elsewhere/shot.png", "a screenshot")
-        .canonicalize()
-        .unwrap();
+    let photo =
+        fasttext::paths::canonical(&scratch.file("elsewhere/shot.png", "a screenshot")).unwrap();
     cx.write_to_clipboard(copied(vec![photo]));
     paste(cx);
     assert_eq!(text(&workspace, cx), "![shot](assets/shot.png)");
@@ -1382,10 +1378,8 @@ fn a_picture_on_the_clipboard_is_pasted_as_a_picture(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, cx| window.press("backspace", cx))
         .unwrap();
     settle(window, cx);
-    let report = scratch
-        .file("report 2026.pdf", "a report")
-        .canonicalize()
-        .unwrap();
+    let report =
+        fasttext::paths::canonical(&scratch.file("report 2026.pdf", "a report")).unwrap();
     cx.write_to_clipboard(copied(vec![report.clone()]));
     paste(cx);
     assert_eq!(text(&workspace, cx), "[report 2026.pdf](report%202026.pdf)");

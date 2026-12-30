@@ -125,7 +125,7 @@ impl Sidebar {
     /// Shows the files of `folder`, which is open from now on if it was
     /// not: the folders open before it stay open.
     pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Workspace>) {
-        self.canonical_folder = folder.canonicalize().ok();
+        self.canonical_folder = crate::paths::canonical(&folder).ok();
         if self.place_of(&folder).is_none() {
             self.folders
                 .push((folder.clone(), self.canonical_folder.clone()));
@@ -143,14 +143,14 @@ impl Sidebar {
     /// when the app starts, in the order they had.
     pub fn keep_folder(&mut self, folder: PathBuf) {
         if self.place_of(&folder).is_none() {
-            let canonical = folder.canonicalize().ok();
+            let canonical = crate::paths::canonical(&folder).ok();
             self.folders.push((folder, canonical));
         }
     }
 
     /// Where `folder` is among the open ones.
     fn place_of(&self, folder: &Path) -> Option<usize> {
-        let canonical = folder.canonicalize().ok();
+        let canonical = crate::paths::canonical(folder).ok();
         self.folders.iter().position(|(open, open_canonical)| {
             open == folder || (canonical.is_some() && *open_canonical == canonical)
         })
@@ -590,7 +590,7 @@ impl Workspace {
         // Open documents are known by their canonical paths, the list by
         // the path the folder was opened with.
         let path = self.active_document().read(cx).path()?;
-        let canonical_root = root.canonicalize().ok()?;
+        let canonical_root = crate::paths::canonical(root).ok()?;
         let inner = path.parent()?.strip_prefix(&canonical_root).ok()?;
         Some(root.join(inner)).filter(|folder| folder.is_dir())
     }

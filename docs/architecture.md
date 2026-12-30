@@ -58,6 +58,7 @@ src/
 │   ├── alerts.rs    GitHub 提示块
 │   ├── math.rs      公式
 │   └── footnotes.rs 脚注
+├── paths.rs       一个文件按系统的叫法是哪条路径：`canonicalize`，在 Windows 上去掉 `\\?\` 这个前缀
 ├── ui.rs          几处都要画的小东西：弹层的卡片底、行上悬停才出现的关闭按钮、未保存的圆点
 ├── live/
 │   ├── mod.rs       LiveEditor：状态、和文档对齐、打开和收起一块、块之间移动

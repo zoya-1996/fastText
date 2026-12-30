@@ -301,7 +301,8 @@ impl Workspace {
                             };
                         std::fs::write(&file_written, &text)?;
                         // Kept under the name the file is opened by.
-                        let file = file_written.canonicalize().unwrap_or(file_written);
+                        let file =
+                            crate::paths::canonical(&file_written).unwrap_or(file_written);
                         if let Some(folder) = folder {
                             write_held(&folder, &file, Held::of(counterpart))?;
                         }

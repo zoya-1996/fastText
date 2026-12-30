@@ -438,7 +438,7 @@ fn main() {
                 options.sidebar,
                 Some(SidebarTab::Files | SidebarTab::OpenDocuments)
             ) || options.search.is_some()))
-        .then(|| options.source.canonicalize().ok())
+        .then(|| fasttext::paths::canonical(&options.source).ok())
         .flatten()
         .and_then(|path| path.parent().map(|dir| dir.to_path_buf())),
         feishu: fasttext::feishu::Config {

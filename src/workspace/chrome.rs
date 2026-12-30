@@ -512,7 +512,9 @@ pub(super) fn with_gone(whole: SharedString, gone: Option<&Gone>) -> SharedStrin
     }
 }
 
-/// Shows a path under the home directory with `~`.
+/// Shows a path under the home directory with `~`. Where folders are told
+/// apart by `/`: on Windows a path is shown whole, a home is not written
+/// `~` there.
 pub(super) fn abbreviate_home(path: &str) -> String {
     match std::env::home_dir() {
         Some(home) => match path.strip_prefix(home.to_string_lossy().as_ref()) {

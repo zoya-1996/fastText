@@ -156,7 +156,7 @@ fn search_notes(roots: &[PathBuf], query: &str, open: &[OpenText]) -> SearchResu
                 results.truncated = true;
                 break;
             }
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let canonical = crate::paths::canonical(&path).unwrap_or_else(|_| path.clone());
             if !seen.insert(canonical.clone()) {
                 continue;
             }

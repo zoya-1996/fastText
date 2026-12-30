@@ -28,7 +28,7 @@ impl Scratch {
         std::fs::create_dir_all(&dir).unwrap();
         // Symlinks in the temp dir would make paths differ from the ones the
         // workspace resolves.
-        Self(dir.canonicalize().unwrap())
+        Self(fasttext::paths::canonical(&dir).unwrap())
     }
 
     pub fn dir(&self) -> &Path {
