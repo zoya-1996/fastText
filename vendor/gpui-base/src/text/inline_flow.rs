@@ -1,3 +1,5 @@
+// Modified by fastText (2026-12-29): the changes are marked `fastText:` and
+// listed in vendor/README.md.
 use std::{
     cell::RefCell,
     ops::Range,
@@ -1128,7 +1130,10 @@ fn layout_measured_flow(
                         let segment_font_size = font_size * *scale;
                         let shaped_line =
                             shape_line(subtext.clone(), segment_font_size, &runs, window);
-                        let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
+                        // fastText: code that is part of the line has no box.
+                        let is_code = highlights
+                            .iter()
+                            .any(|(_, h)| h.is_boxed_code(font_size, window.rem_size()));
                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
                         let width = shaped_line.width() + insets.left + insets.right;
                         // Measure the run by its glyph box. The body strut already
@@ -1549,6 +1554,21 @@ fn line_ranges(
             ranges.push(hard_line);
             continue;
         }
+        // fastText: a line with code in it breaks where its text does; see
+        // `CodeLineBreaks`.
+        if let Some(breaks) = CodeLineBreaks::of(flow, &hard_line, text_style) {
+            let spans = shaped_spans(flow, image_sizes, objects, text_style, &hard_line, window);
+            let mut start = hard_line.start;
+            while start < hard_line.end {
+                let mut end = breaks.line_end(&spans, start, wrap_width);
+                if end > start && end < hard_line.end {
+                    end += hanging_len(flow, end, hard_line.end);
+                }
+                ranges.push(start..end);
+                start = end;
+            }
+            continue;
+        }
         let mut wrap_fragments = Vec::new();
         for (ix, item, item_range) in flow.over(&hard_line) {
             match item {
@@ -1635,6 +1655,177 @@ fn line_ranges(
     }
 
     ranges
+}
+
+/// fastText: where a hard line that holds inline code may be broken.
+///
+/// The line wrapper is handed a span of code that fits on a line as one
+/// element, which it keeps whole and attached to the words beside it: a span
+/// that does not fit in what is left of a line goes to the next as a whole,
+/// and the line it left stays short, by most of its width when the span is
+/// long. An editor holding the same words as text (the block being written
+/// in) breaks them wherever text is broken, so the lines of a paragraph
+/// changed as it was opened and closed.
+///
+/// A hard line with code is broken here instead, the way that editor breaks
+/// a line (`measured_wrap_ranges` in `input/editor/display_map`): at the
+/// last line break opportunity of its text that fits, by the widths the
+/// line is painted with (the code in its own font and size, within its
+/// insets on every line it is on); a word wider than a line at the last
+/// grapheme that fits. An object or an image stands in the text as a letter,
+/// as it does for the wrapper, so it stays with the word it is written
+/// against.
+///
+/// Inside a span of code set in a family of its own only some of the
+/// opportunities are taken, see [`code_breaks_at`]: a name, a path or an
+/// option stays in one piece, as it did, unless it is wider than a line.
+/// Code set in the family of the text around it (a host that writes in its
+/// blocks sets it so, to have it where its editor has it) is broken as that
+/// text is, at every opportunity, which is where the editor breaks it.
+struct CodeLineBreaks {
+    /// Where the hard line starts in the flow.
+    start: usize,
+    len: usize,
+    /// The offsets in the hard line after which it may be broken, the end of
+    /// the line among them.
+    opportunities: Vec<usize>,
+    /// Where each grapheme of the hard line ends.
+    grapheme_ends: Vec<usize>,
+}
+
+impl CodeLineBreaks {
+    /// The breaks of `hard_line`, if it holds code: a span set in a family
+    /// of its own, which is what the wrapper was handed as an element.
+    fn of(flow: &FlowItems, hard_line: &Range<usize>, text_style: &TextStyle) -> Option<Self> {
+        let holds_code = flow.over(hard_line).any(|(ix, item, item_range)| {
+            let MeasureItem::Text { .. } = item else {
+                return false;
+            };
+            let start = hard_line.start.max(item_range.start) - item_range.start;
+            let end = hard_line.end.min(item_range.end) - item_range.start;
+            start < end
+                && flow
+                    .text_ranges(ix)
+                    .highlights
+                    .overlapping(start..end)
+                    .iter()
+                    .any(|(_, highlight)| highlight.font_family.is_some())
+        });
+        if !holds_code {
+            return None;
+        }
+
+        let mut line = String::with_capacity(hard_line.len());
+        // The spans of code set in a family of their own, as offsets in the
+        // hard line.
+        let mut code = Vec::new();
+        for (ix, item, item_range) in flow.over(hard_line) {
+            match item {
+                MeasureItem::Text { text, .. } => {
+                    let start = hard_line.start.max(item_range.start) - item_range.start;
+                    let end = hard_line.end.min(item_range.end) - item_range.start;
+                    let at = line.len();
+                    for (range, highlight) in
+                        flow.text_ranges(ix).highlights.overlapping(start..end)
+                    {
+                        let (from, to) = (range.start.max(start), range.end.min(end));
+                        let own_family = highlight
+                            .font_family
+                            .as_ref()
+                            .is_some_and(|family| *family != text_style.font_family);
+                        if own_family && from < to {
+                            code.push(at + from - start..at + to - start);
+                        }
+                    }
+                    line.push_str(&text[start..end]);
+                }
+                MeasureItem::Object { .. } | MeasureItem::Image { .. } => {
+                    line.extend(std::iter::repeat_n('a', IMAGE_LEN));
+                }
+            }
+        }
+        debug_assert_eq!(line.len(), hard_line.len());
+
+        let grapheme_ends = line
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| ix + grapheme.len())
+            .collect::<Vec<_>>();
+        let opportunities = unicode_linebreak::linebreaks(&line)
+            .map(|(ix, _)| ix)
+            .filter(|ix| grapheme_ends.binary_search(ix).is_ok())
+            .filter(|ix| {
+                let in_code = code.iter().any(|span| span.start < *ix && *ix < span.end);
+                !in_code || code_breaks_at(&line, *ix)
+            })
+            .collect();
+        count_line_work(line.len());
+        Some(Self {
+            start: hard_line.start,
+            len: line.len(),
+            opportunities,
+            grapheme_ends,
+        })
+    }
+
+    /// Where the line that starts at flow offset `start` ends, `wrap_width`
+    /// wide.
+    fn line_end(&self, spans: &ShapedSpans, start: usize, wrap_width: Pixels) -> usize {
+        let hard_end = self.start + self.len;
+        if spans.fit(start..hard_end, wrap_width) {
+            return hard_end;
+        }
+        let local = start - self.start;
+        let fits = |end: usize| spans.fit(start..self.start + end, wrap_width);
+
+        let first = self.opportunities.partition_point(|end| *end <= local);
+        let words = &self.opportunities[first..];
+        let count = fitting_count(words.len(), |ix| fits(words[ix]));
+        if count > 0 {
+            return self.start + words[count - 1];
+        }
+        // A word wider than the line: as many of its graphemes as fit, and
+        // one at the least.
+        let first = self.grapheme_ends.partition_point(|end| *end <= local);
+        let ends = &self.grapheme_ends[first..];
+        let count = fitting_count(ends.len(), |ix| fits(ends[ix]));
+        ends.get(count.max(1) - 1)
+            .map_or(hard_end, |end| self.start + end)
+    }
+}
+
+/// fastText: whether a span of code is broken at `ix` of `line`, a line
+/// break opportunity inside it: after a space, and beside a character of a
+/// script written without spaces between words (Chinese, Japanese, Korean,
+/// and the full-width marks set with them). The other opportunities in code
+/// are at the marks of a name, a path or an option (`C:` then `\tmp`, `--`
+/// then `amend`), which read as two things when they are parted.
+fn code_breaks_at(line: &str, ix: usize) -> bool {
+    let parts = |c: char| c.is_whitespace() || c >= '\u{2E80}';
+    line[..ix].chars().next_back().is_some_and(parts)
+        || line[ix..].chars().next().is_some_and(parts)
+}
+
+/// fastText: how many of `count` candidates in order fit, when one that does
+/// not fit is followed by none that does: found by doubling, then halving.
+fn fitting_count(count: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut low = 0;
+    let mut high = 1;
+    while high <= count && fits(high - 1) {
+        low = high;
+        if high == count {
+            break;
+        }
+        high = (high * 2).min(count);
+    }
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if fits(mid - 1) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 fn hanging_len(flow: &FlowItems, ix: usize, end: usize) -> usize {

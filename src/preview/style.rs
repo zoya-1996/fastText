@@ -125,6 +125,56 @@ pub fn text_view_style_spaced(font_size: Pixels, spacing: LineSpacing, cx: &App)
         .with_paragraph_gap(rems(f32::from(font_size) * paragraph_gap(spacing) / 16.))
 }
 
+/// The style of the blocks of a document drawn by a view that writes in
+/// them where they stand: [`text_view_style_spaced`], with code in a line
+/// set as the editor that takes a block's place sets it.
+///
+/// That editor has one family and one size for all it holds, and no room to
+/// leave beside a run of it: code in it is the text of the block, shaded.
+/// Drawn in the monospaced family, smaller and with room at either end, a
+/// span of Latin code came out a fifth wider than it is written, so a line
+/// that ends near it broke elsewhere: a block was a line higher shut than
+/// open, and the page moved by a line at each press on it. Here the code is
+/// drawn in the family and at the size the editor has it in, without room
+/// beside it, and stands where it is written.
+///
+/// `size` is the size of the text the code is among: that of the body, or
+/// of a heading (`heading_scale`), whose code is as large as the heading.
+pub fn written_view_style(
+    size: Pixels,
+    font_size: Pixels,
+    spacing: LineSpacing,
+    cx: &App,
+) -> TextViewStyle {
+    let style = text_view_style_spaced(font_size, spacing, cx);
+    let mut code = style
+        .inline_code_style()
+        .clone()
+        .font_family(body_font_family(cx))
+        .text_size(size)
+        .px(px(0.));
+    // No room above and below either: it would be added to the line the
+    // code is on, which is as high in the editor as any other.
+    code.padding.top = None;
+    code.padding.bottom = None;
+    // Code of the size of the text and with no room about it is no box to
+    // the renderer but a part of its line, shaded: with the shade the
+    // editor has behind code.
+    style
+        .with_inline_code(HighlightStyle {
+            background_color: Some(written_code_shade(cx)),
+            ..Default::default()
+        })
+        .with_inline_code_style(code)
+}
+
+/// What is behind code in a line of a block that is written in where it
+/// stands, drawn and being written alike: a little of the text's own
+/// color, which shows over whatever the block lies on.
+pub fn written_code_shade(cx: &App) -> Hsla {
+    cx.theme().foreground.opacity(0.07)
+}
+
 /// The same style for text that is not on the page: `well` is the color
 /// code is set off with, which has to differ from what the text lies on.
 pub fn text_view_style_over(font_size: Pixels, well: Hsla, cx: &App) -> TextViewStyle {

@@ -299,6 +299,9 @@ pub struct LiveEditor {
     wallpaper: Option<Arc<std::path::Path>>,
     /// This frame's context for rendering blocks, built once per frame.
     render_context: Option<RenderContext>,
+    /// `render_context` for a heading of each level, the first first: code
+    /// in a heading is as large as the heading.
+    heading_contexts: Vec<RenderContext>,
     pending_click: Option<PendingClick>,
     /// Where the caret was when that press was made, for the status bar
     /// to go on showing until the press has put the caret where it goes:
@@ -408,6 +411,7 @@ impl LiveEditor {
             text_len: 0,
             options,
             render_context: None,
+            heading_contexts: Vec::new(),
             pending_click: None,
             caret_before_press: None,
             pending_button: MouseButton::Left,

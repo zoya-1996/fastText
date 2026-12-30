@@ -238,7 +238,7 @@ impl LiveEditor {
                         .child(self.row_canvas(id, false, cx))
                         .into_any_element();
                 }
-                let content = match (&block.raw, &self.render_context) {
+                let content = match (&block.raw, self.context_of(&block.node)) {
                     _ if block.picture.is_some() => {
                         let picture = block.picture.as_ref().expect("checked above");
                         self.render_picture(block, picture, cx)
@@ -715,6 +715,18 @@ impl LiveEditor {
     /// What is settled before the view is drawn: that it is in step with
     /// the document, that the block which is open has the caret, and what
     /// the blocks are rendered with this time.
+    /// What `node`, a block of the document, is rendered with: a heading
+    /// with the context of its level.
+    fn context_of(&self, node: &BlockNode) -> Option<&RenderContext> {
+        match node {
+            BlockNode::Heading { level, .. } => self
+                .heading_contexts
+                .get(usize::from(level.saturating_sub(1)))
+                .or(self.render_context.as_ref()),
+            _ => self.render_context.as_ref(),
+        }
+    }
+
     fn prepare_to_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.estimate_rows_at_new_width(window, cx);
         self.prepare_found(window, cx);
@@ -769,6 +781,9 @@ impl LiveEditor {
         for (identifier, link) in &self.link_references {
             context = context.with_link_reference(identifier.clone(), link.clone());
         }
+        self.heading_contexts = (1..=6)
+            .map(|level| preview::heading_render_context(&context, level, self.options, cx))
+            .collect();
         self.render_context = Some(context);
         self.images = Some(preview::document_images(
             base_dir.as_deref(),

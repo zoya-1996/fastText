@@ -50,8 +50,6 @@ const DEFAULT_HIGHLIGHT: u32 = 0xfef08a;
 /// show; a second press that comes later than this still selects the word
 /// the first was on (see `aim_double_press`).
 const MARKS_WAIT: Duration = Duration::from_millis(200);
-/// How much of the text's color is behind a span of code.
-const CODE_WELL: f32 = 0.07;
 /// What the text of a cell of a table is read after: a letter and a space
 /// make of anything a line of a paragraph, as the text of a cell is, and
 /// of `# 一` or `- 一` no heading and no list.
@@ -627,10 +625,9 @@ fn decorate(marks: &mut Marks, inline: &Inline, lead: usize, written: &str, cx: 
         return;
     };
     let theme = cx.theme();
-    // Code is set off by a little of the text's own color, which shows
-    // over the panel behind the block whatever that is made of; on the
-    // page it is the shade the renderer sets code off with.
-    let well = theme.foreground.opacity(CODE_WELL);
+    // Code has behind it what the renderer draws behind the code of a
+    // block of this view.
+    let well = preview::written_code_shade(cx);
     let (muted, link, page) = (theme.muted_foreground, theme.link, theme.background);
     let shown = |range: &Range<usize>| -> Option<Range<usize>> {
         let range = range.start.checked_sub(lead)?..range.end.checked_sub(lead)?;

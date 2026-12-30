@@ -6713,6 +6713,158 @@ fn code_begun_in_text_is_shown_as_it_is_written(cx: &mut TestAppContext) {
     assert!(shown.contains("**粗**"), "{shown}");
 }
 
+/// How many characters of the open block's text are on its first line.
+fn first_line_len(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> usize {
+    let live = live(workspace, cx);
+    cx.update(|cx| {
+        let editor = live.read(cx).region_editor().expect("a block is open");
+        let editor = editor.read(cx);
+        let text = editor.value().to_string();
+        let mut first_top = None;
+        let mut count = 0;
+        for (at, character) in text.char_indices() {
+            let Some(bounds) = editor.range_to_bounds(&(at..at + character.len_utf8())) else {
+                continue;
+            };
+            let top = *first_top.get_or_insert(bounds.top());
+            if (bounds.top() - top).abs() >= px(1.) {
+                break;
+            }
+            count += 1;
+        }
+        count
+    })
+}
+
+/// Code in a line is broken where the text around it is. The renderer set
+/// a span of code that fitted on a line as one piece: one that did not fit
+/// in what was left of a line went to the next whole and left that line
+/// short, half empty when the span was long. Open, the same words are text
+/// in an editor and fill the line, so a paragraph with a long span in it
+/// was a line higher shut than open, and its lines changed places at every
+/// press on it and on the block beside it.
+#[gpui_kit::test]
+fn code_in_a_line_is_broken_where_the_text_around_it_is(cx: &mut TestAppContext) {
+    // How many characters a line of the page holds.
+    let measure = format!("{}\n", "字".repeat(400));
+    let (_scratch, window, workspace) = open_note("code-wrap-measure", &measure, cx);
+    edit("字", Caret::Start, &workspace, window, cx);
+    let line = first_line_len(&workspace, cx);
+    assert!(line >= 20, "a line holds {line} characters");
+
+    // Half a line of text, code most of a line long, and half a line more.
+    // Kept whole, the code is on a line of its own and there are three
+    // lines; broken as text is, it starts on the first and there are two.
+    let before = "前".repeat(line / 2);
+    let code = "码".repeat(line * 8 / 10);
+    let after = "后".repeat(line * 55 / 100);
+    let note = format!(
+        "一行\n\n{two}\n\n{before}`{code}`{after}\n\n{three}\n\n末尾\n",
+        two = "二".repeat(line * 3 / 2),
+        three = "三".repeat(line * 5 / 2),
+    );
+    let (_scratch, window, workspace) = open_note("code-wrap", &note, cx);
+    let live = live(&workspace, cx);
+    let height = |row: usize, cx: &mut TestAppContext| {
+        cx.update(|cx| live.read(cx).row_bounds(row))
+            .expect("the row is laid out")
+            .size
+            .height
+    };
+    let (one, two, three) = (height(0, cx), height(1, cx), height(3, cx));
+    let a_line = two - one;
+    assert!(
+        a_line > px(8.) && (three - two - a_line).abs() < px(1.),
+        "rows of one, two and three lines are {one:?}, {two:?} and {three:?} high"
+    );
+    let shut = height(2, cx);
+    assert!(
+        (shut - two).abs() < a_line / 2.,
+        "the paragraph with code is {shut:?} high, where two lines are {two:?} and three {three:?}"
+    );
+
+    // And it is as many lines open as shut.
+    edit("前", Caret::Start, &workspace, window, cx);
+    let open = height(2, cx);
+    assert!(
+        (open - shut).abs() < a_line / 2.,
+        "open it is {open:?} high, shut {shut:?}"
+    );
+}
+
+/// Code in a line stands where it is written, and so does what follows it:
+/// a block with code in it is the same shut and open. Drawn in the
+/// monospaced family, smaller and with room at either end, a span of Latin
+/// code was a fifth wider than the editor has it. A line that ended near
+/// one broke elsewhere open than shut, and a press on the block next to
+/// such a line made it one line more or less, and moved the page by a line
+/// (the user's recording, 2026-12-29).
+#[gpui_kit::test]
+fn what_follows_code_in_a_line_is_where_it_is_written(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+
+    // In a heading, whose code is as large as it; in a paragraph, after a
+    // span with a space in it and after one set against a bracket; in an
+    // item of a list.
+    let note = "# 题目 `code_one` 之后甲\n\n\
+        一段话 `code two` 之后乙，再有（括号）`code_3` 之后丙\n\n\
+        - 一项 `code_four` 之后丁\n\n\
+        末尾的一段\n";
+    let (_scratch, window, workspace) = open_note("code-place", note, cx);
+    let live = live(&workspace, cx);
+    // The rows of the page: a block that is open is a row as well.
+    let rows_of_page = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let live = live.read(cx);
+            (0..4).map(|row| live.row_bounds(row)).collect::<Vec<_>>()
+        })
+    };
+    let rows = rows_of_page(cx);
+    assert!(rows.iter().all(Option::is_some), "{rows:?}");
+
+    for word in ["之后甲", "之后乙", "之后丙", "之后丁"] {
+        // Where the word is drawn: the search marks it there.
+        dispatch(Search, window, cx);
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.look_for(word, window, cx));
+        })
+        .unwrap();
+        settle(window, cx);
+        assert_eq!(found(&workspace, cx), "1/1");
+        let drawn = found_box(&workspace, cx).expect("the word is drawn");
+
+        // Put away, the search leaves the block open with the word
+        // selected: where the editor has it.
+        press("escape", window, cx);
+        settle(window, cx);
+        let written = cx
+            .update(|cx| {
+                let editor = live.read(cx).region_editor()?.read(cx);
+                editor.range_to_bounds(&editor.selected_range())
+            })
+            .expect("the word is selected in the open block");
+        assert!(
+            (written.left() - drawn.left()).abs() < px(0.75)
+                && (written.right() - drawn.right()).abs() < px(0.75),
+            "{word} is drawn at {:?}..{:?} and written at {:?}..{:?}",
+            drawn.left(),
+            drawn.right(),
+            written.left(),
+            written.right(),
+        );
+        assert!(
+            (written.center().y - drawn.center().y).abs() < px(2.),
+            "{word} is drawn on the line at {:?} and written on the one at {:?}",
+            drawn.center().y,
+            written.center().y,
+        );
+        // And no row is another height for the block being open.
+        assert_eq!(rows_of_page(cx), rows, "with {word} open");
+        press("escape", window, cx);
+        settle(window, cx);
+    }
+}
+
 /// An input method composes in the text as it stands, and what it gives
 /// in the end goes into the source where the caret was.
 #[gpui_kit::test]
