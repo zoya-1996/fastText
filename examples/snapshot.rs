@@ -104,6 +104,7 @@ struct Options {
     /// What to look for in the source, from the bar for that; with a `=`,
     /// what follows it is what to put in place of a match.
     find: Option<String>,
+    find_steps: usize,
     /// Opens the document as one of a folder given with `--tab`, picked in
     /// the sidebar, and not by itself.
     of_folder: bool,
@@ -210,6 +211,7 @@ fn parse_options() -> Options {
         table_menu: None,
         typed: None,
         find: None,
+        find_steps: 0,
         of_folder: false,
         fold: Vec::new(),
         settings: false,
@@ -305,6 +307,8 @@ fn parse_options() -> Options {
             "--choose-block-color" => options.choose_block_color = true,
             "--type" => options.typed = Some(value()),
             "--find" => options.find = Some(value()),
+            // Steps on from the first place found, so many times.
+            "--find-step" => options.find_steps = value().parse().unwrap(),
             "--of-folder" => options.of_folder = true,
             // Folds a heading of the outline, by its place among the
             // headings; given more than once, each in turn.
@@ -691,6 +695,16 @@ fn main() {
         })
         .expect("the window updates");
         settle(&mut cx);
+        for _ in 0..options.find_steps {
+            cx.update_window(window, |_, window, cx| {
+                let field = workspace.read(cx).find_query().clone();
+                field.update(cx, |field, cx| field.focus(window, cx));
+            })
+            .expect("the window updates");
+            cx.update_window(window, |_, window, cx| window.press("enter", cx))
+                .expect("the window updates");
+            settle(&mut cx);
+        }
     }
 
     if let Some(needle) = &options.select {

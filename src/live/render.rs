@@ -203,9 +203,25 @@ impl LiveEditor {
                 .into_any_element(),
             Row::Region => self.render_region(window, cx),
             Row::Block(ix) => {
+                // While text is looked for, the places it is at in this
+                // block are painted behind what the block draws.
+                self.mark_block(ix, cx);
+                let marks = self.row_marks(ix, cx);
                 let block = &self.blocks[ix];
                 let id = block.id;
                 if let Some(cells) = &block.table {
+                    let cells = marks
+                        .as_ref()
+                        .and_then(|marks| marks.cells)
+                        .unwrap_or(cells);
+                    // A wash is the table's own to lay: it is no wider
+                    // than the table, as the row is.
+                    let wash = marks.as_ref().and_then(|marks| marks.wash(cx));
+                    let table = self.render_table_block(id, cells, wash, window, cx);
+                    let table = match marks {
+                        Some(marks) => marks.over(table, false, cx),
+                        None => table,
+                    };
                     return div()
                         .id(("live-row", id as usize))
                         .group(table::TABLE_GROUP)
@@ -218,15 +234,11 @@ impl LiveEditor {
                                 this.on_block_mouse_down(id, event, window, cx)
                             },
                         ))
-                        .child(self.selected_wash(
-                            self.render_table_block(id, cells, window, cx),
-                            ix,
-                            cx,
-                        ))
+                        .child(self.selected_wash(table, ix, cx))
                         .child(self.row_canvas(id, false, cx))
                         .into_any_element();
                 }
-                let content = match (&block.raw, &self.render_context) {
+                let content = match (&block.raw, self.context_of(&block.node)) {
                     _ if block.picture.is_some() => {
                         let picture = block.picture.as_ref().expect("checked above");
                         self.render_picture(block, picture, cx)
@@ -238,14 +250,22 @@ impl LiveEditor {
                         .text_color(cx.theme().muted_foreground)
                         .child(raw.clone())
                         .into_any_element(),
-                    (None, Some(context)) => block.node.render_with_id(
-                        ("live-block", id as usize),
-                        block.flow,
-                        context,
-                        window,
-                        cx,
-                    ),
+                    (None, Some(context)) => marks
+                        .as_ref()
+                        .and_then(|marks| marks.node)
+                        .unwrap_or(&block.node)
+                        .render_with_id(
+                            ("live-block", id as usize),
+                            block.flow,
+                            context,
+                            window,
+                            cx,
+                        ),
                     (None, None) => div().into_any_element(),
+                };
+                let content = match marks {
+                    Some(marks) => marks.over(content, true, cx),
+                    None => content,
                 };
                 // The pointer says what a press would do: text that opens
                 // to be written in shows the caret of text.
@@ -695,8 +715,21 @@ impl LiveEditor {
     /// What is settled before the view is drawn: that it is in step with
     /// the document, that the block which is open has the caret, and what
     /// the blocks are rendered with this time.
+    /// What `node`, a block of the document, is rendered with: a heading
+    /// with the context of its level.
+    fn context_of(&self, node: &BlockNode) -> Option<&RenderContext> {
+        match node {
+            BlockNode::Heading { level, .. } => self
+                .heading_contexts
+                .get(usize::from(level.saturating_sub(1)))
+                .or(self.render_context.as_ref()),
+            _ => self.render_context.as_ref(),
+        }
+    }
+
     fn prepare_to_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.estimate_rows_at_new_width(window, cx);
+        self.prepare_found(window, cx);
         // The controls on tables report where they are as they are drawn.
         self.table_controls.borrow_mut().clear();
         self.picture_controls.borrow_mut().clear();
@@ -748,6 +781,9 @@ impl LiveEditor {
         for (identifier, link) in &self.link_references {
             context = context.with_link_reference(identifier.clone(), link.clone());
         }
+        self.heading_contexts = (1..=6)
+            .map(|level| preview::heading_render_context(&context, level, self.options, cx))
+            .collect();
         self.render_context = Some(context);
         self.images = Some(preview::document_images(
             base_dir.as_deref(),
@@ -990,10 +1026,6 @@ impl LiveEditor {
                 cx.stop_propagation();
                 this.close(window, cx);
             }
-        }))
-        .capture_action(cx.listener(|_, _: &Search, _, cx| {
-            cx.stop_propagation();
-            cx.emit(LiveEvent::FindRequested);
         }))
     }
 }

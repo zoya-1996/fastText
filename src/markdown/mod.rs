@@ -5,6 +5,7 @@
 
 mod blank;
 mod blocks;
+mod find;
 mod format;
 mod history;
 mod inline;
@@ -26,6 +27,7 @@ pub use blank::{
 #[cfg(test)]
 pub(crate) use blank::{parser_reads, random_documents};
 pub use blocks::BlockMap;
+pub use find::find_all;
 pub use format::{
     ItemLead, ItemMark, LinePrefix, TextEdit, break_paragraph, continue_list, highlight,
     insert_block, insert_pictures, is_web_address, item_lead, link_target_at, opens_item,

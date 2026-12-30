@@ -10,6 +10,7 @@
 //! A table is the exception to "shown as its source": it stays a table and
 //! opens one cell at a time, see [`table`].
 
+mod find;
 mod heading;
 mod item;
 mod link;
@@ -44,7 +45,7 @@ use gpui_kit::component::{
     input::{
         Backspace, BufferPoint, Copy, Cut, Delete, Editor, EditorState, Enter, Escape,
         IndentInline, InputEditsEvent, InputEvent, MoveDown, MoveLeft, MoveRight, MoveUp,
-        OutdentInline, Redo, RopeExt as _, Search, SelectAll, TabSize, Undo,
+        OutdentInline, Redo, RopeExt as _, SelectAll, TabSize, Undo,
     },
     scroll::Scrollbar,
     text::MarkdownExtensions,
@@ -250,9 +251,6 @@ enum Row {
 /// What the live view asks of the window around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveEvent {
-    /// Find was invoked. Searching works on the whole source, which this
-    /// view only ever shows a block of.
-    FindRequested,
     /// The file of the selected picture is to be thrown away, and the
     /// picture taken out with it. Files are not this view's to move.
     TrashPicture,
@@ -301,6 +299,9 @@ pub struct LiveEditor {
     wallpaper: Option<Arc<std::path::Path>>,
     /// This frame's context for rendering blocks, built once per frame.
     render_context: Option<RenderContext>,
+    /// `render_context` for a heading of each level, the first first: code
+    /// in a heading is as large as the heading.
+    heading_contexts: Vec<RenderContext>,
     pending_click: Option<PendingClick>,
     /// Where the caret was when that press was made, for the status bar
     /// to go on showing until the press has put the caret where it goes:
@@ -364,16 +365,20 @@ pub struct LiveEditor {
     /// that press was over: a key since has made it otherwise.
     press_left: Option<(Range<usize>, usize)>,
     /// The letter the last press of the left button was on, if it was on
-    /// one of the block that is open: where the press was, where the
-    /// letter is in what the block says, and how long that was. The second
-    /// press of two is for the word of that letter, see `aim_double_press`.
-    pressed_letter: Option<(Point<Pixels>, usize, usize)>,
+    /// one of the block that is open. The second press of two is for the
+    /// word of that letter, see `aim_double_press`; and a press on the
+    /// first letter of an inline element is in that element, see
+    /// `enter_pressed_element`.
+    pressed_letter: Option<pointer::PressedLetter>,
     /// The link the pointer rests on in the text that is drawn, and what
     /// waits to show or put away its card; see `on_pointer_move_for_links`.
     hovered_link: Option<link::HoveredLink>,
     hover_task: Option<Task<()>>,
     /// The menu open on the table being edited, if one is.
     table_menu: Option<TableMenu>,
+    /// What is being looked for in the document, while the bar of the
+    /// search is over this view; see [`find`].
+    finding: Option<find::Finding>,
 }
 
 impl LiveEditor {
@@ -407,6 +412,7 @@ impl LiveEditor {
             text_len: 0,
             options,
             render_context: None,
+            heading_contexts: Vec::new(),
             pending_click: None,
             caret_before_press: None,
             pending_button: MouseButton::Left,
@@ -434,6 +440,7 @@ impl LiveEditor {
             hovered_link: None,
             hover_task: None,
             table_menu: None,
+            finding: None,
             picture: None,
             picture_drag: None,
             picture_frame: Rc::default(),
@@ -998,6 +1005,8 @@ impl LiveEditor {
             .collect();
         self.blocks = parsed;
         self.text_len = text.len();
+        // What is looked for is looked for in the text as it now is.
+        self.refresh_found(text);
         let blocks = &self.blocks;
         self.table_geometry
             .borrow_mut()
@@ -1651,6 +1660,12 @@ impl LiveEditor {
                 cx,
             );
         });
+        if self.finding.is_some() {
+            // The blocks were moved along, not parsed again: the places
+            // of what is looked for are found anew.
+            let text = self.document.read(cx).text(cx);
+            self.refresh_found(&text);
+        }
         cx.notify();
     }
 

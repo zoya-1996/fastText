@@ -50,8 +50,6 @@ const DEFAULT_HIGHLIGHT: u32 = 0xfef08a;
 /// show; a second press that comes later than this still selects the word
 /// the first was on (see `aim_double_press`).
 const MARKS_WAIT: Duration = Duration::from_millis(200);
-/// How much of the text's color is behind a span of code.
-const CODE_WELL: f32 = 0.07;
 /// What the text of a cell of a table is read after: a letter and a space
 /// make of anything a line of a paragraph, as the text of a cell is, and
 /// of `# 一` or `- 一` no heading and no list.
@@ -375,10 +373,70 @@ impl LiveEditor {
             cx.background_executor().timer(MARKS_WAIT).await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.press_settling = false;
+                this.enter_pressed_element(window, cx);
                 this.tend_marks(window, cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// Once a press has settled: puts the caret in the element whose
+    /// first letter was pressed, where the press left it before that
+    /// element. Its marks come out as for a caret anywhere else in it.
+    ///
+    /// The editor reads a press as the place between two letters nearest
+    /// to it, and one on the left half of the first letter of an element
+    /// as the place before the element, where a caret is outside of it
+    /// (see [`InlineSpan::holds`]): what is typed there is no part of it.
+    /// That is so for a caret a key brought there. A press is on a
+    /// letter, and that letter is the element's: the user pressed on the
+    /// head of a path set as code, to change it, and no backticks came.
+    ///
+    /// Not for a press beside the line, which the editor reads as one
+    /// before its first letter: that one is for the head of the line, and
+    /// moves nothing. Nor once a key has moved the caret or written.
+    pub(super) fn enter_pressed_element(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pressed) = self.pressed_letter.filter(|pressed| pressed.on_it) else {
+            return;
+        };
+        if self.pointer_held
+            || self.pending_click.is_some()
+            || self.press_left != self.editor_as_it_is(cx)
+        {
+            return;
+        }
+        let Self {
+            region,
+            link_references,
+            ..
+        } = self;
+        let Some(region) = region.as_mut() else {
+            return;
+        };
+        let (written, selection) = region.written(cx);
+        if !selection.is_empty() || written.len() != pressed.said {
+            return;
+        }
+        // The caret is right before the letter that was pressed.
+        if region.shown_offset(pressed.place, cx) != region.editor.read(cx).cursor() {
+            return;
+        }
+        let Some(marks) = region.marks.as_mut() else {
+            return;
+        };
+        let opens_with = marks.lead.clone();
+        let lead = opens_with.len();
+        let inline = marks.read(
+            &format!("{opens_with}{written}"),
+            link_references.iter().map(|(name, _)| name.as_ref()),
+        );
+        let (caret, letter) = (selection.start + lead, pressed.place + lead);
+        let pressed_into = inline.spans.iter().any(|span| {
+            span.content.start <= letter && letter < span.content.end && !span.holds(caret)
+        });
+        if pressed_into {
+            self.select_written(pressed.place..pressed.place, window, cx);
+        }
     }
 
     /// Puts what is selected in the block that is open on the clipboard
@@ -412,7 +470,7 @@ impl LiveEditor {
     /// those of where the caret last rested: selecting moves nothing. An
     /// input method is left to compose in the text as it stands.
     pub(super) fn tend_marks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.put_marks(None, window, cx);
+        self.put_marks(None, false, window, cx);
     }
 
     /// Selects `selection` of what the region's editor stands for (see
@@ -424,8 +482,31 @@ impl LiveEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_written_showing(selection, false, window, cx);
+    }
+
+    /// As [`Self::select_written`], with the marks of what the selection
+    /// begins in brought out, as a caret there brings them out: for
+    /// selecting what is otherwise out of sight, the address of a link
+    /// say, which a search has found.
+    pub(super) fn select_written_in_sight(
+        &mut self,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_written_showing(selection, true, window, cx);
+    }
+
+    fn select_written_showing(
+        &mut self,
+        selection: Range<usize>,
+        in_sight: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.conceals_marks() {
-            self.put_marks(Some(selection), window, cx);
+            self.put_marks(Some(selection), in_sight, window, cx);
             return;
         }
         let Some(region) = self.region.as_ref() else {
@@ -437,9 +518,13 @@ impl LiveEditor {
         });
     }
 
+    /// `in_sight` is for a selection asked for with `select`: the marks
+    /// of what it begins in are shown with it, see
+    /// [`Self::select_written_in_sight`].
     fn put_marks(
         &mut self,
         select: Option<Range<usize>>,
+        in_sight: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -500,7 +585,7 @@ impl LiveEditor {
         // they are those of where the caret last rested, if the text is
         // still the one it rested in: none come out for a selection, and
         // none for one a command made.
-        if selected.is_empty() {
+        if selected.is_empty() || in_sight {
             marks.rested = Some(selected.start);
         } else if select.is_some() {
             marks.rested = None;
@@ -600,10 +685,9 @@ fn decorate(marks: &mut Marks, inline: &Inline, lead: usize, written: &str, cx: 
         return;
     };
     let theme = cx.theme();
-    // Code is set off by a little of the text's own color, which shows
-    // over the panel behind the block whatever that is made of; on the
-    // page it is the shade the renderer sets code off with.
-    let well = theme.foreground.opacity(CODE_WELL);
+    // Code has behind it what the renderer draws behind the code of a
+    // block of this view.
+    let well = preview::written_code_shade(cx);
     let (muted, link, page) = (theme.muted_foreground, theme.link, theme.background);
     let shown = |range: &Range<usize>| -> Option<Range<usize>> {
         let range = range.start.checked_sub(lead)?..range.end.checked_sub(lead)?;

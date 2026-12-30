@@ -515,16 +515,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            LiveEvent::FindRequested => {
-                // Search lives in the source editor, which has all the text.
-                self.set_view_mode(ViewMode::Editor, window, cx);
-                cx.spawn_in(window, async move |_, cx| {
-                    // The editor takes the command once it has been drawn.
-                    cx.background_executor().timer(FIND_DELAY).await;
-                    cx.update(|window, cx| window.dispatch_action(Box::new(Search), cx))
-                })
-                .detach_and_log_err(cx);
-            }
             LiveEvent::TrashPicture => self.trash_selected_picture(window, cx),
         }
     }

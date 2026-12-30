@@ -238,8 +238,17 @@ impl Workspace {
             .relative()
             .size_full()
             .bg(self.page_surface(cx))
+            // Escape puts the search away from the page as well as from
+            // its own fields, before it closes the block that is open.
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.close_find(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(Self::measure_page(cx))
             .child(live)
+            // Over the page, which is drawn first.
+            .children(self.render_find(cx))
             .into_any_element()
     }
 

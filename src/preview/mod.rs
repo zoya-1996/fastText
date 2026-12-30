@@ -24,7 +24,8 @@ pub(crate) use images::{percent_decode, percent_encode};
 pub use style::{
     BODY_LINE_HEIGHT, HEADING_LINE_HEIGHT, PAGE_TOP, READING_WIDTH, body_font_family,
     heading_padding, heading_scale, line_height, page_margin, paragraph_gap, set_body_font,
-    text_view_style, text_view_style_over, text_view_style_spaced,
+    text_view_style, text_view_style_over, text_view_style_spaced, written_code_shade,
+    written_view_style,
 };
 
 /// How a preview is drawn, beyond the document it shows.
@@ -68,7 +69,9 @@ pub fn preview_extensions(
 }
 
 /// What rendering single blocks of a document takes, for a view that lays
-/// the blocks out itself. They come out as they do in the preview.
+/// the blocks out itself. They come out as they do in the preview, but for
+/// code in a line, which is set as it is written; see
+/// [`written_view_style`].
 pub fn block_render_context(
     base_dir: Option<&Path>,
     options: PreviewOptions,
@@ -76,7 +79,8 @@ pub fn block_render_context(
 ) -> RenderContext {
     let images = document_images(base_dir, options.remote_images);
     RenderContext::from_app(cx)
-        .with_style(text_view_style_spaced(
+        .with_style(written_view_style(
+            options.font_size,
             options.font_size,
             options.spacing,
             cx,
@@ -84,6 +88,22 @@ pub fn block_render_context(
         .with_markdown_extensions(Arc::new(markdown_extensions(images.clone())))
         .with_body_font_size(options.font_size)
         .with_image_source(move |uri| images(uri))
+}
+
+/// `context` for a heading of `level`: code in it is as large as the
+/// heading, as it is in the editor the heading is written in.
+pub fn heading_render_context(
+    context: &RenderContext,
+    level: u8,
+    options: PreviewOptions,
+    cx: &App,
+) -> RenderContext {
+    context.clone().with_style(written_view_style(
+        options.font_size * heading_scale(level),
+        options.font_size,
+        options.spacing,
+        cx,
+    ))
 }
 
 /// What rendering the one item of a list that is being written in takes.
@@ -96,7 +116,8 @@ pub fn item_render_context(
     cx: &App,
 ) -> RenderContext {
     RenderContext::from_app(cx)
-        .with_style(text_view_style_spaced(
+        .with_style(written_view_style(
+            options.font_size,
             options.font_size,
             options.spacing,
             cx,

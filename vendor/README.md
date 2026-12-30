@@ -5,7 +5,7 @@
 | 目录 | 包 | 改了的文件 |
 | --- | --- | --- |
 | `gpui-component/` | `gpui-component` 0.11.0 | `src/highlighter/highlighter.rs` |
-| `gpui-base/` | `gpui-base` 0.11.0 | `src/text/state.rs`、`src/text/inline.rs`、`src/text/editor_host.rs` |
+| `gpui-base/` | `gpui-base` 0.11.0 | `src/text/state.rs`、`src/text/inline.rs`、`src/text/editor_host.rs`、`src/text/inline_flow.rs` |
 
 其余文件一字未动（`Cargo.toml.orig` 是上游的原始清单，留着对照）。为什么改、改之前和之后各是多少毫秒，见 `docs/architecture.md` 的“性能”一节（2026-12-14）。2026-12-14 看过 0.12.0，这几处和 0.11.0 一样，升级不能代替这些改动。
 
@@ -40,14 +40,41 @@
 
 用处：一次按下如果是在链接上，块打开、按下结束之后，光标放进那个链接里（`LiveEditor::enter_pressed_link`），链接的卡片随之出来；指针停在链接上时，卡片放在那整块的上方，不盖住链接本身（`live/link.rs`）。测试：`tests/live.rs` 的 `a_press_on_a_link_puts_the_caret_in_it`（去掉这一处，光标落在链接前面）。
 
+## gpui-base：行内代码照文字折行，也可以算作文字的一部分（2026-12-29）
+
+两处，都是为了即时渲染里“一块收起和打开是同一个样子”：打开的那一块是编辑器，行内代码在它里面只是带底色的普通文字。
+
+**一、有行内代码的行，照文字的折法折（`inline_flow.rs`）。** 渲染器排一段有行内代码的文字时（`line_ranges`），把一行放得下的代码当成一个“元素”交给 GPUI 的折行器。折行器不拆元素，还把它和两边的词粘在一起：这一行剩下的地方放不下，代码就整块去下一行，上一行空着；代码很长时空出半行。编辑器里同样的字哪里能折就在哪里折，所以点一下，这一段的行就重排一次。
+
+- 新增 `CodeLineBreaks`：一个硬行里有行内代码（带自己的字体的那种高亮）时，不交给折行器，由它来定每一行在哪结束。做法照编辑器折一行的办法（`input/editor/display_map/text_wrapper.rs` 的 `measured_wrap_ranges`）：`unicode_linebreak` 给出可以折的地方，取放得下的最后一个；宽度用 `ShapedSpans`（这一行实际画出来的宽度，代码按它自己的字体、字号，每一行上的那一截各算一次留白）；一个词比一行还宽，就按字拆，至少放一个字。图片和自定义的行内对象在文字里当一个字母，和折行器里一样，所以它们还是粘着旁边的词。
+- 代码和周围的文字是同一种字体时（即时渲染就是这样设的），所有可以折的地方都算，和编辑器折在同一处。
+- 代码用的是自己的字体时（预览：等宽），代码里面只取一部分可以折的地方（`code_breaks_at`）：空格后面，和不靠空格分词的文字（中日韩，连同全角标点）旁边。别的地方都是名字、路径、选项中间的标点（`C:` 和 `\tmp`、`--` 和 `amend`），拆开了像两样东西，所以不带空格的英文代码还和以前一样是一整块。
+- `fitting_count`：先翻倍再折半地找“前几个放得下”，一行只量十来次。
+- 没有行内代码的行不走这条路，一个字节都没变。
+
+**二、和正文一样大、四边不留白的代码，跟整行一起排字（`inline.rs`）。** 渲染器把每一段行内代码单独切出来排字（`text_size_ranges` 按“是不是代码”分段），再垫一个圆角的盒子。单独排字时，代码前后那个字的宽度可能和整行一起排时不一样：收尾的全角括号被排窄了 3 点，后面的字就整体偏了 3 点，而编辑器是整行一起排的。
+
+- 新增 `InlineHighlight::is_boxed_code`：代码的字号和正文不同，或者任何一边有留白（内边距、边框），才算一个“盒子”。`text_size_ranges` 和 `layout_measured_flow` 里原来问“是不是代码”的两处改成问它。
+- 不算盒子的代码不再分段，和整行一起排字；也不画盒子，底色留在高亮里，和任何一段带底色的文字一样由文字自己画（一整行高的矩形，编辑器的装饰也是这样画的）。底色取 `TextViewStyle::inline_code` 的那一个，宿主要自己给（默认值是建样式时那套主题的强调色）。
+- 渲染器默认的行内代码（0.875 倍字号、左右各 4 点）仍然是盒子，预览不受影响。
+
+为什么不在 fastText 里自己做：一行在哪折、哪几个字一起排，都是渲染器排版时在里面定的，宿主插不进手。fastText 这边能做的只有不把它标成代码，可是渲染器没有“只有底色、不改字色”的行内标记（高亮会把字改成黑或白）。
+
+上游的几个测试写的是“放得下的代码不拆”（`inline_code_near_the_wrap_width_does_not_overflow_the_flow`、`a_period_or_space_after_inline_code_as_wide_as_the_line_stays_on_it`、`long_inline_code_wraps_in_mixed_flow`、`long_inline_code_word_fills_each_line`），用的都是不带空格的英文名字、等宽字体，改了以后照样通过。
+
+测试：
+
+- fastText：`tests/live.rs` 的 `code_in_a_line_is_broken_where_the_text_around_it_is`（去掉 `CodeLineBreaks`，那一段是三行而不是两行）、`what_follows_code_in_a_line_is_where_it_is_written`（代码后面的字，画出来的位置和编辑器里的一样）。
+- 第二处在 fastText 的无头测试里看不出来：那里的字宽是假的，没有“前后文不同、宽度就不同”这回事。它由这里新加的单元测试 `text::inline::…::code_that_is_part_of_its_line_is_shaped_with_it` 守着（升级时要连同改动一起搬过去），再加截图逐像素比：`cargo run --features snapshot --example snapshot -- 文档 out.png --mode live --block-style off` 和加上 `--edit "某一块里的字"` 各一张，文档里要有“全角括号后面紧跟行内代码”的一行；没有这一处改动时，括号后面那一截差 3 点。
+
 ## 这两个包自己的测试
 
-- gpui-base：在 `vendor/gpui-base` 里跑 `cargo test --features test-support --lib --tests`（开发依赖要联网下载，慢的话照 README 的“依赖下载慢”只给这一条命令加镜像）。2026-12-14 改完是单元测试 1799 个、集成测试全部通过；只去掉 `measure_all` 时有 3 个失败（缩放字号后的总高度、同样块数的文档换进来后的总高度、`reveal_range` 滚到没排过的块），就是上面后几条修的。
+- gpui-base：在 `vendor/gpui-base` 里跑 `cargo test --features test-support --lib --tests`（开发依赖要联网下载，慢的话照 README 的“依赖下载慢”只给这一条命令加镜像）。2026-12-14 改完是单元测试 1799 个、集成测试全部通过（2026-12-29 加了一个，1800 个，只跑了 `--lib`）；只去掉 `measure_all` 时有 3 个失败（缩放字号后的总高度、同样块数的文档换进来后的总高度、`reveal_range` 滚到没排过的块），就是上面后几条修的。
 - gpui-component：它的测试要读上游仓库里这个包之外的文件（`assets/`、`themes/`、`examples/`），单独编不起来。它的改动由 fastText 的测试覆盖。
 
 ## 升级 gpui-kit 时
 
 1. 把新版本的这两个包从 `~/.cargo/registry/src/*/` 拷进来，覆盖这里的目录（先把这里的改动留一份）。
 2. 按上面的说明把每一处改回去：先看新版本是不是已经有了同样的做法，有了就不用再改，并把这里对应的一条删掉。
-3. 跑 `cargo test`，尤其是上面列出的三个测试；再照 `docs/architecture.md` 量一遍（`what_the_waits_cost`、`what_a_view_costs_the_first_time`）。
+3. 跑 `cargo test`，尤其是上面列出的几个测试；再照 `docs/architecture.md` 量一遍（`what_the_waits_cost`、`what_a_view_costs_the_first_time`）。
 4. 如果三处都不需要了，删掉 `vendor/` 和 `Cargo.toml` 里的 `[patch.crates-io]`。

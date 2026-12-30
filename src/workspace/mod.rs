@@ -79,10 +79,6 @@ pub use crate::settings::{SidebarTab, ViewMode};
 pub type FontPicker = SelectState<SearchableVec<SharedString>>;
 pub use search::{FileMatches, SearchResults};
 
-/// How long the source editor is given to appear before it is sent the find
-/// command asked for in the live view.
-const FIND_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// What looks at every frame of a window, see `Workspace::watch_frames`.
 type FrameWatch = Rc<dyn Fn(&mut Window, &mut App)>;
 

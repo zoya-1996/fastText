@@ -108,6 +108,30 @@ impl InlineHighlight {
         insets
     }
 
+    /// fastText: whether this is code set apart from the text it is in: in
+    /// a size of its own, or with room of its own about it. Such code is
+    /// shaped by itself and drawn on a box.
+    ///
+    /// Code as large as the text and with no room about it is part of the
+    /// line: it is shaped with what is beside it and shaded as any range of
+    /// the line is. A host that writes in its blocks sets code so (in the
+    /// family of the text as well), to have every glyph where its editor
+    /// has it. Shaped apart, the glyph before or after the code can come out
+    /// another width than it has in a line shaped whole (a full-width
+    /// bracket that ends a run is set narrower), and the rest of the line
+    /// stood a few pixels off.
+    pub(super) fn is_boxed_code(&self, body: Pixels, rem_size: Pixels) -> bool {
+        if self.font_size_scale.is_none() {
+            return false;
+        }
+        let size = self.font_size(body, rem_size);
+        let insets = self.code_insets(size, rem_size);
+        size != body
+            || [insets.top, insets.right, insets.bottom, insets.left]
+                .into_iter()
+                .any(|inset| inset > Pixels::ZERO)
+    }
+
     /// Layers `other` over `self`, the way [`HighlightStyle::highlight`] does.
     fn highlight(mut self, other: &InlineHighlight) -> Self {
         self.style = self.style.highlight(other.style);
@@ -432,7 +456,8 @@ pub(super) fn text_size_ranges(
         push(
             range.clone(),
             highlight.font_size(font_size, rem_size) / font_size,
-            highlight.font_size_scale.is_some(),
+            // fastText: code that is part of the line is shaped with it.
+            highlight.is_boxed_code(font_size, rem_size),
         );
         cursor = range.end;
     }
@@ -2010,6 +2035,35 @@ mod fade_highlights_tests {
         let (_, faded) = &combined[0];
         assert_eq!(faded.style.underline.unwrap().color.unwrap().a, 0.25);
         assert_eq!(faded.style.strikethrough.unwrap().color.unwrap().a, 0.25);
+    }
+
+    /// fastText: code as large as the text and with no room about it is
+    /// shaped with its line; code in a size of its own, or with room about
+    /// it, by itself.
+    #[test]
+    fn code_that_is_part_of_its_line_is_shaped_with_it() {
+        let body = px(16.);
+        let code = |style: StyleRefinement| InlineHighlight {
+            font_size_scale: Some(0.875),
+            code_style: Some(style),
+            ..Default::default()
+        };
+        let ranges = |code: InlineHighlight| text_size_ranges(9, &[(3..6, code)], body, px(16.));
+
+        let written = code(StyleRefinement::default().text_size(body).px(px(0.)));
+        assert!(!written.is_boxed_code(body, px(16.)));
+        assert_eq!(ranges(written), [(0..9, 1.)]);
+
+        // As the renderer has it of itself: smaller, with room at the ends.
+        let boxed = code(StyleRefinement::default());
+        assert!(boxed.is_boxed_code(body, px(16.)));
+        assert_eq!(ranges(boxed).len(), 3);
+        // As large as the text, with room at the ends.
+        let roomy = code(StyleRefinement::default().text_size(body).px(px(2.)));
+        assert!(roomy.is_boxed_code(body, px(16.)));
+        assert_eq!(ranges(roomy), [(0..3, 1.), (3..6, 1.), (6..9, 1.)]);
+        // Text that is not code is never a box.
+        assert!(!InlineHighlight::default().is_boxed_code(body, px(16.)));
     }
 
     #[test]
