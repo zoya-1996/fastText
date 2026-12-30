@@ -17,7 +17,15 @@
 # macOS is the platform the app is written and tested for. The Windows and
 # Linux jobs are experimental: they build (first on 2026-12-17), but the app
 # has not been tried there, and the code is not adapted to them yet (the
-# menus are the macOS menu bar). They do not hold a release back.
+# menus are the macOS menu bar).
+#
+# The draft is given whatever packages were built. A platform that failed
+# to build leaves its package out, and so does one whose machines never
+# came; nothing is held back for it, nor for the tests (2026-12-30: GitHub
+# had no macOS runner, the tests and the macOS package did not run, and the
+# Windows package that was built went nowhere). What the draft lacks, and
+# that the tests did not pass or did not run, is written at its top by
+# scripts/ci-release-note.sh: it is read there before it is published.
 #
 # It does not run on every push: each of the three builds takes ten to
 # fifteen minutes.
@@ -231,23 +239,24 @@ jobs:
 
   release:
     name: 发布草稿
-    # Waits for every package, but needs only the tests and the macOS one:
-    # an experimental platform failing to build leaves its package out.
+    # Waits for every job, and puts into the draft whatever was built: see
+    # the head of this file. Only when the version job named a tag (one was
+    # pushed, or a run started by hand was asked to put its packages into
+    # Releases), and at least one package was built.
     needs: [version, test, macos, windows, linux]
-    # Only when the version job named a tag: one was pushed, or a run
-    # started by hand was asked to put its packages into Releases.
     if: >-
       ${{ !cancelled()
           && needs.version.outputs.tag != ''
-          && needs.test.result == 'success'
-          && needs.macos.result == 'success' }}
+          && (needs.macos.result == 'success'
+              || needs.windows.result == 'success'
+              || needs.linux.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # For the script that says what the draft lacks; a run started by
+      # hand also pushes the tag, which needs the commit.
       - uses: actions/checkout@v7
-        # Only a run started by hand pushes the tag, which needs the commit.
-        if: github.event_name == 'workflow_dispatch'
       - uses: actions/download-artifact@v8
         with:
           path: packages
@@ -258,6 +267,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
+          TEST: ${{ needs.test.result }}
+          MACOS: ${{ needs.macos.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          LINUX: ${{ needs.linux.result }}
         run: |
           ls -l packages
           existing=false
@@ -280,15 +293,47 @@ jobs:
             git tag --force "$TAG" "$GITHUB_SHA"
             git push --force origin "refs/tags/$TAG"
           fi
+          # What the draft lacks, for its top; nothing when it is whole.
+          sh scripts/ci-release-note.sh > lacks.md
+          if [ -s lacks.md ]; then
+            echo "::warning::这个草稿不完整：有的包没有打出来，或者测试没有通过。草稿开头写着缺什么。"
+          fi
           if [ "$existing" = "true" ]; then
+            # The draft holds the packages of this run and no others: one
+            # an earlier run built from another commit, for a platform this
+            # run has no package for, would not be of the commit the tag is
+            # on. A run made again for its failed jobs has the packages of
+            # the jobs that had succeeded among its artifacts still.
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --json assets --jq '.assets[].name' > before.txt
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              gh release delete-asset "$TAG" "$asset" \
+                --repo "$GITHUB_REPOSITORY" --yes
+            done < before.txt
             gh release upload "$TAG" packages/* \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
+            # What an earlier run said the draft lacked is said anew.
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --json body --jq .body \
+              | sed '/<!-- fastText:incomplete -->/,/<!-- \/fastText:incomplete -->/d' \
+              > body.md
+            { cat lacks.md; [ ! -s lacks.md ] || echo; cat body.md; } > notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --notes-file notes.md
           else
+            # What is given as notes stands before the generated ones.
+            if [ -s lacks.md ]; then
+              set -- --notes-file lacks.md
+            else
+              set --
+            fi
             gh release create "$TAG" packages/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "fastText ${TAG#v}" \
               --generate-notes \
               --draft \
-              --verify-tag
+              --verify-tag \
+              "$@"
           fi
