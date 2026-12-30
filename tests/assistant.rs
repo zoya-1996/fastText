@@ -574,6 +574,63 @@ fn a_question_typed_in_the_panel_goes_on_with_the_conversation(cx: &mut TestAppC
     assert!(conversation[1].1.starts_with("重新开始\n\n<文档"));
 }
 
+/// The field a question is written in is as high as what is written in
+/// it. It was one line high when empty, and the user, on seeing it, took
+/// it for a field of a fixed size and asked for one that can be made
+/// larger: it is two lines high from the start, and grows to twelve.
+#[gpui_kit::test]
+fn the_field_for_a_question_is_as_high_as_what_is_written_in_it(cx: &mut TestAppContext) {
+    let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);
+    let _service = Service::start(completion(&["好。"]), cx);
+    set_up(&workspace, window, cx);
+    dispatch(ToggleAssistant, window, cx);
+    let height = |cx: &mut TestAppContext| {
+        settle(window, cx);
+        cx.update_window(window, |_, window, _| {
+            window
+                .try_find("assistant-composer")
+                .expect("the field is there")
+                .bounds()
+                .size
+                .height
+        })
+        .unwrap()
+    };
+    let another_line = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| window.press("shift-enter", cx))
+            .unwrap();
+        type_text("又一行", window, cx);
+    };
+
+    // Room for two lines, with nothing written and with two.
+    let empty = height(cx);
+    type_text("第一行", window, cx);
+    assert_eq!(height(cx), empty);
+    another_line(cx);
+    assert_eq!(height(cx), empty);
+    // A third line makes it a line higher, and so does each one after it.
+    another_line(cx);
+    let three = height(cx);
+    let line = three - empty;
+    assert!(line > gpui_kit::px(10.), "a third line made it {line:?} higher");
+    another_line(cx);
+    assert!((height(cx) - three - line).abs() < gpui_kit::px(0.5));
+    // To twelve lines, and no further: what is past them is scrolled to.
+    for _ in 4..12 {
+        another_line(cx);
+    }
+    let twelve = height(cx);
+    assert!(
+        (twelve - empty - line * 10.).abs() < gpui_kit::px(1.),
+        "twelve lines are {twelve:?} high, two {empty:?} and a line {line:?}"
+    );
+    another_line(cx);
+    another_line(cx);
+    assert_eq!(height(cx), twelve);
+    // Nothing was sent by all that.
+    assert!(turns(&workspace, cx).is_empty());
+}
+
 #[gpui_kit::test]
 fn an_answer_that_fails_says_why_and_can_be_asked_for_again(cx: &mut TestAppContext) {
     let (window, workspace) = open_workspace_in(ViewMode::Editor, cx);

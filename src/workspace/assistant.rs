@@ -59,6 +59,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// begin: a model may think for a good while between two things it says.
 const SILENCE: Duration = Duration::from_secs(120);
 
+/// How many lines the field for a question shows: with nothing in it, and
+/// at the most.
+const COMPOSER_LINES: Range<usize> = 2..12;
+
 /// How wide the panel opens, and how far it can be dragged.
 pub(super) const PANEL_WIDTH: Pixels = px(360.);
 pub(super) const PANEL_WIDTH_RANGE: std::ops::Range<Pixels> = px(300.)..px(640.);
@@ -375,8 +379,13 @@ impl Assistant {
     pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let config = settings.ai.clone();
         let composer = cx.new(|cx| {
+            // Two lines high to begin with, so that it reads as a field
+            // to write in at length and not as one line to fill, and as
+            // high as what is written in it from there on: the user took
+            // the field of one line for a fixed one, and asked for one
+            // that can be made larger. Past twelve lines it scrolls.
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(COMPOSER_LINES.start, COMPOSER_LINES.end)
                 .submit_on_enter(true)
                 .placeholder("问点什么… ↩ 发送，⇧↩ 换行")
         });
