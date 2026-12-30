@@ -365,10 +365,11 @@ pub struct LiveEditor {
     /// that press was over: a key since has made it otherwise.
     press_left: Option<(Range<usize>, usize)>,
     /// The letter the last press of the left button was on, if it was on
-    /// one of the block that is open: where the press was, where the
-    /// letter is in what the block says, and how long that was. The second
-    /// press of two is for the word of that letter, see `aim_double_press`.
-    pressed_letter: Option<(Point<Pixels>, usize, usize)>,
+    /// one of the block that is open. The second press of two is for the
+    /// word of that letter, see `aim_double_press`; and a press on the
+    /// first letter of an inline element is in that element, see
+    /// `enter_pressed_element`.
+    pressed_letter: Option<pointer::PressedLetter>,
     /// The link the pointer rests on in the text that is drawn, and what
     /// waits to show or put away its card; see `on_pointer_move_for_links`.
     hovered_link: Option<link::HoveredLink>,

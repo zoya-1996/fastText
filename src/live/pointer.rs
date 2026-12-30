@@ -7,6 +7,21 @@ use super::*;
 /// How far apart two presses may be and still be on the same place.
 const SAME_PLACE: Pixels = px(4.);
 
+/// The letter of the block that is open which a press was on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PressedLetter {
+    /// Where the press was.
+    pub(super) position: Point<Pixels>,
+    /// Where the letter is in what the block says, see [`Region::written`].
+    pub(super) place: usize,
+    /// How long what the block says was then: a place in it is one in
+    /// that text.
+    pub(super) said: usize,
+    /// Whether the pointer was on the letter as it is drawn, and not
+    /// beside the line it is the nearest letter of.
+    pub(super) on_it: bool,
+}
+
 impl LiveEditor {
     pub(super) fn on_block_mouse_down(
         &mut self,
@@ -247,11 +262,33 @@ impl LiveEditor {
         let Some(region) = self.region.as_ref() else {
             return;
         };
-        self.pressed_letter = Some((
-            event.position,
-            region.letter_place(letter, cx),
-            region.written(cx).0.len(),
-        ));
+        // The editor answers with the first letter of a line for a press
+        // in the margin before it: whether the pointer is on the letter
+        // is told by where the letter is drawn.
+        let on_it = {
+            let state = editor.read(cx);
+            let value = state.value();
+            let long = value
+                .get(letter..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(0, char::len_utf8);
+            // A letter a line wraps at is told as reaching into the next.
+            let on_one_line = |drawn: &Bounds<Pixels>| {
+                state
+                    .line_height()
+                    .is_some_and(|line| drawn.size.height < line * 1.5)
+            };
+            state
+                .range_to_bounds(&(letter..letter + long))
+                .filter(on_one_line)
+                .is_some_and(|drawn| drawn.contains(&event.position))
+        };
+        self.pressed_letter = Some(PressedLetter {
+            position: event.position,
+            place: region.letter_place(letter, cx),
+            said: region.written(cx).0.len(),
+            on_it,
+        });
     }
 
     /// Has the second press of two on the block that is open select the
@@ -286,11 +323,12 @@ impl LiveEditor {
         let editor = region.editor.clone();
         // The letter of the first press, if this press is where that was
         // and the block says what it said.
-        let first = self.pressed_letter.filter(|(position, _, said)| {
-            let gone = event.position - *position;
-            gone.x.abs().max(gone.y.abs()) <= SAME_PLACE && region.written(cx).0.len() == *said
+        let first = self.pressed_letter.filter(|pressed| {
+            let gone = event.position - pressed.position;
+            gone.x.abs().max(gone.y.abs()) <= SAME_PLACE
+                && region.written(cx).0.len() == pressed.said
         });
-        let letter = first.map(|(_, place, _)| region.shown_offset(place, cx));
+        let letter = first.map(|pressed| region.shown_offset(pressed.place, cx));
         crate::double_press::aim_at(&editor, event, letter, window, cx)
     }
 

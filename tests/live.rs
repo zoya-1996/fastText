@@ -6494,6 +6494,139 @@ fn the_marks_of_what_is_pressed_come_out_once_the_press_has_settled(cx: &mut Tes
     assert_eq!(caret_in_editor(&workspace, cx), "甲乙**加粗".len());
 }
 
+/// A press on the first letter of an element is a press on that element.
+/// The editor reads one on the left half of a letter as the place before
+/// the letter, and before the first letter of an element a caret is
+/// outside of it: the user pressed on the head of a path set as code, in
+/// an item of a list, and saw no backticks (2026-12-30).
+#[gpui_kit::test]
+fn a_press_on_the_first_letter_of_an_element_brings_out_its_marks(cx: &mut TestAppContext) {
+    let note = "- 第一项：甲 / 乙；别的 丙\n\
+        - 文档甲 `D:\\资料\\`；清单（含附件）`D:\\归档\\目录` 之后\n\n\
+        **加粗**开头的一段，后面有[链接](https://example.com)和别的字\n";
+    let item = "文档甲 D:\\资料\\；清单（含附件）D:\\归档\\目录 之后";
+    let second_out = "文档甲 D:\\资料\\；清单（含附件）`D:\\归档\\目录` 之后";
+    let (_scratch, window, workspace) = open_note("marks-first-letter", note, cx);
+    edit("文档甲", Caret::Start, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+    // The left half of the `D` the second span of code begins with.
+    let drawn = letter_drawn("D:\\归", &workspace, cx);
+    let on_first = point(drawn.left() + px(2.), drawn.center().y);
+    // And the right half of the bracket before it: the same place between
+    // two letters, pressed from the other side.
+    let before = letter_drawn("）", &workspace, cx);
+    let on_bracket = point(before.right() - px(2.), before.center().y);
+    let boundary = item.find("D:\\归").unwrap();
+
+    // In the block that is open. Held, and a moment after: nothing yet.
+    button(true, 1, on_first, window, cx);
+    settle(window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), boundary);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+    button(false, 1, on_first, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+    // Settled: the backticks, and the caret before the letter pressed,
+    // which is in the code.
+    settle(window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(second_out));
+    assert_eq!(caret_in_editor(&workspace, cx), boundary + "`".len());
+    assert_eq!(
+        caret_offset(&workspace, cx),
+        note.find("D:\\归"),
+        "the caret is before the letter that was pressed"
+    );
+    assert_eq!(text(&workspace, cx), note);
+    assert!(!is_dirty(&workspace, cx));
+
+    // The letter before the element, pressed on its right half, is that
+    // letter: the caret is at the same place, and outside.
+    edit("文档甲", Caret::Start, &workspace, window, cx);
+    button(true, 1, on_bracket, window, cx);
+    button(false, 1, on_bracket, window, cx);
+    settle(window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), boundary);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+
+    // From another block that is open, and with none open: the press
+    // opens the item, and is made again on its editor.
+    edit("第一项", Caret::Start, &workspace, window, cx);
+    button(true, 1, on_first, window, cx);
+    button(false, 1, on_first, window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+    settle(window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(second_out));
+    press("escape", window, cx);
+    settle(window, cx);
+    button(true, 1, on_first, window, cx);
+    button(false, 1, on_first, window, cx);
+    settle(window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(second_out));
+    assert_eq!(caret_offset(&workspace, cx), note.find("D:\\归"));
+
+    // A key right after the press is answered as a key is: what is typed
+    // before the element is no part of it.
+    edit("文档甲", Caret::Start, &workspace, window, cx);
+    button(true, 1, on_first, window, cx);
+    button(false, 1, on_first, window, cx);
+    a_moment(&workspace, window, cx);
+    type_text("新", window, cx);
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), note.replace("`D:\\归", "新`D:\\归"));
+    press("cmd-z", window, cx);
+    settle(window, cx);
+    assert_eq!(text(&workspace, cx), note);
+
+    // Bold at the head of a line, and a link: the same.
+    let paragraph = "加粗开头的一段，后面有链接和别的字";
+    edit("开头的一段", Caret::End, &workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(paragraph));
+    let bold = letter_drawn("加", &workspace, cx);
+    // Beside the line, before its first letter: the editor reads it as a
+    // press before that letter, and it is one for the head of the line.
+    // Nothing moves.
+    button(true, 1, point(bold.left() - px(6.), bold.center().y), window, cx);
+    button(false, 1, point(bold.left() - px(6.), bold.center().y), window, cx);
+    settle(window, cx);
+    assert_eq!(caret_in_editor(&workspace, cx), 0);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(paragraph));
+    // On the letter.
+    button(true, 1, point(bold.left() + px(2.), bold.center().y), window, cx);
+    button(false, 1, point(bold.left() + px(2.), bold.center().y), window, cx);
+    a_moment(&workspace, window, cx);
+    assert_eq!(written(&workspace, cx).as_deref(), Some(paragraph));
+    settle(window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("**加粗**开头的一段，后面有链接和别的字")
+    );
+    assert_eq!(caret_in_editor(&workspace, cx), "**".len());
+    // On the first letter of the link, where it is now that the marks of
+    // what is bold are out.
+    let link = letter_drawn("链", &workspace, cx);
+    button(true, 1, point(link.left() + px(2.), link.center().y), window, cx);
+    button(false, 1, point(link.left() + px(2.), link.center().y), window, cx);
+    settle(window, cx);
+    assert_eq!(
+        written(&workspace, cx).as_deref(),
+        Some("加粗开头的一段，后面有[链接](https://example.com)和别的字")
+    );
+    assert_eq!(
+        caret_in_editor(&workspace, cx),
+        "加粗开头的一段，后面有[".len()
+    );
+
+    // Twice on that first letter is its word, and no marks.
+    press("escape", window, cx);
+    edit("文档甲", Caret::Start, &workspace, window, cx);
+    press_twice_at(on_first, &workspace, window, cx);
+    settle(window, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "D");
+    assert_eq!(written(&workspace, cx).as_deref(), Some(item));
+    assert_eq!(text(&workspace, cx), note);
+}
+
 /// Two presses on a word select that word. With the marks of the word put
 /// back at the first press, the word had moved aside by the time the
 /// second came, which selected what stood there then.

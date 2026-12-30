@@ -373,10 +373,70 @@ impl LiveEditor {
             cx.background_executor().timer(MARKS_WAIT).await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.press_settling = false;
+                this.enter_pressed_element(window, cx);
                 this.tend_marks(window, cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// Once a press has settled: puts the caret in the element whose
+    /// first letter was pressed, where the press left it before that
+    /// element. Its marks come out as for a caret anywhere else in it.
+    ///
+    /// The editor reads a press as the place between two letters nearest
+    /// to it, and one on the left half of the first letter of an element
+    /// as the place before the element, where a caret is outside of it
+    /// (see [`InlineSpan::holds`]): what is typed there is no part of it.
+    /// That is so for a caret a key brought there. A press is on a
+    /// letter, and that letter is the element's: the user pressed on the
+    /// head of a path set as code, to change it, and no backticks came.
+    ///
+    /// Not for a press beside the line, which the editor reads as one
+    /// before its first letter: that one is for the head of the line, and
+    /// moves nothing. Nor once a key has moved the caret or written.
+    pub(super) fn enter_pressed_element(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pressed) = self.pressed_letter.filter(|pressed| pressed.on_it) else {
+            return;
+        };
+        if self.pointer_held
+            || self.pending_click.is_some()
+            || self.press_left != self.editor_as_it_is(cx)
+        {
+            return;
+        }
+        let Self {
+            region,
+            link_references,
+            ..
+        } = self;
+        let Some(region) = region.as_mut() else {
+            return;
+        };
+        let (written, selection) = region.written(cx);
+        if !selection.is_empty() || written.len() != pressed.said {
+            return;
+        }
+        // The caret is right before the letter that was pressed.
+        if region.shown_offset(pressed.place, cx) != region.editor.read(cx).cursor() {
+            return;
+        }
+        let Some(marks) = region.marks.as_mut() else {
+            return;
+        };
+        let opens_with = marks.lead.clone();
+        let lead = opens_with.len();
+        let inline = marks.read(
+            &format!("{opens_with}{written}"),
+            link_references.iter().map(|(name, _)| name.as_ref()),
+        );
+        let (caret, letter) = (selection.start + lead, pressed.place + lead);
+        let pressed_into = inline.spans.iter().any(|span| {
+            span.content.start <= letter && letter < span.content.end && !span.holds(caret)
+        });
+        if pressed_into {
+            self.select_written(pressed.place..pressed.place, window, cx);
+        }
     }
 
     /// Puts what is selected in the block that is open on the clipboard
