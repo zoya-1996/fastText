@@ -4,7 +4,7 @@
 
 | 目录 | 包 | 改了的文件 |
 | --- | --- | --- |
-| `gpui-component/` | `gpui-component` 0.11.0 | `src/highlighter/highlighter.rs` |
+| `gpui-component/` | `gpui-component` 0.11.0 | `src/highlighter/highlighter.rs`、`src/native_menu/mod.rs` |
 | `gpui-base/` | `gpui-base` 0.11.0 | `src/text/state.rs`、`src/text/inline.rs`、`src/text/editor_host.rs`、`src/text/inline_flow.rs` |
 
 其余文件一字未动（`Cargo.toml.orig` 是上游的原始清单，留着对照）。为什么改、改之前和之后各是多少毫秒，见 `docs/architecture.md` 的“性能”一节（2026-12-14）。2026-12-14 看过 0.12.0，这几处和 0.11.0 一样，升级不能代替这些改动。
@@ -66,6 +66,20 @@
 
 - fastText：`tests/live.rs` 的 `code_in_a_line_is_broken_where_the_text_around_it_is`（去掉 `CodeLineBreaks`，那一段是三行而不是两行）、`what_follows_code_in_a_line_is_where_it_is_written`（代码后面的字，画出来的位置和编辑器里的一样）。
 - 第二处在 fastText 的无头测试里看不出来：那里的字宽是假的，没有“前后文不同、宽度就不同”这回事。它由这里新加的单元测试 `text::inline::…::code_that_is_part_of_its_line_is_shaped_with_it` 守着（升级时要连同改动一起搬过去），再加截图逐像素比：`cargo run --features snapshot --example snapshot -- 文档 out.png --mode live --block-style off` 和加上 `--edit "某一块里的字"` 各一张，文档里要有“全角括号后面紧跟行内代码”的一行；没有这一处改动时，括号后面那一截差 3 点。
+
+## gpui-component：菜单可以改由 GPUI 自己画（2026-12-30）
+
+`NativeMenu`（右键菜单、标签上的菜单、文件夹里的菜单）在 macOS 上是系统的 `NSMenu`，在 Windows 上是 Win32 的 `TrackPopupMenuEx`，别的系统上没有系统菜单，退回成组件库自己画的 `PopupMenu`（`native_menu/fallback.rs`）。用哪一种是编译时按系统定死的。
+
+新增 `native_menu::draw_menus(bool)`：打开之后，不管在哪个系统上，`NativeMenu::show` 都走自己画的那一种。开关是按线程记的（`thread_local`）：应用只在主线程上弹菜单；测试各跑在自己的线程上，一个测试打开它不会影响别的。fastText 在 `lib.rs` 的 `init` 里只给 Windows 打开。
+
+为什么：2026-12-30 第一次有人在 Windows 上运行，在即时渲染里点右键，菜单“渲染很慢”，截图里“AI”那个子菜单只有一个空框。`TrackPopupMenuEx` 是在主线程上自己跑的一个消息循环，而且是从 GPUI 的一个任务里调的：它跑着的时候，GPUI 的垂直同步线程照样每一帧让窗口重画（`WM_PAINT`），别的 GPUI 任务一个都不执行；菜单自己的延时和动画靠的是定时器消息，而 Windows 要等没有东西要画了才发定时器消息。点右键会打开那一块，星星要闪 2.6 秒，这期间窗口每帧都在画。这是照 gpui-pre-windows 和 Win32 的规则读出来的原因，没有在 Windows 上量过；改成自己画之后是否就快了，要等真机确认。
+
+为什么不在 fastText 里自己做：弹哪一种菜单是在 `NativeMenu::show` 里按 `cfg` 分的，编辑器的右键菜单又是编辑器自己调的 `show`，宿主插不进去。加的是一个运行时的开关而不是把 Windows 的 `cfg` 改掉：这台 Mac 编译不了 Windows 目标，`cfg(windows)` 里的改动只能等 CI；开关在哪个系统上都编译、都能测。Windows 的那份实现（`native_menu/windows.rs`）没有动，只是不再走到。
+
+自己画的菜单伸不出窗口（系统菜单可以），别的都在：图标、快捷键、子菜单、高亮颜色的圆点。
+
+测试：`tests/live.rs` 的 `the_menu_of_a_block_is_drawn_by_the_app_where_it_is_asked_to`（打开开关后点右键，八项都在窗口里、点“选中这一段”生效、指到“格式”上子菜单打开、点“粗体”生效；去掉 `show` 里的那三行，菜单不在窗口里，测试失败）。看样子用截图工具：`--context-menu 文字 --submenu 格式`。
 
 ## 这两个包自己的测试
 

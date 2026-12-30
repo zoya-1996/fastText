@@ -46,6 +46,29 @@ mod windows;
 mod fallback;
 pub(crate) use fallback::FallbackMenuOverlay;
 
+// fastText: see `draw_menus`. Of the thread, which for an app is the main
+// one, where menus are shown: tests each run on their own, and one that
+// asks for drawn menus does not change them under another.
+thread_local! {
+    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fastText: has every [`NativeMenu`] shown from now on be the menu GPUI
+/// draws (the one platforms without a native popup get), wherever the app
+/// runs, or the system's own again.
+///
+/// The system's menu on Windows is `TrackPopupMenuEx`, a loop of its own on
+/// the main thread, run from inside a GPUI task. While it runs GPUI goes on
+/// painting the window at every vertical sync, from `WM_PAINT`, and runs no
+/// other task; the menu's own delays and animations are timer messages,
+/// which Windows hands out only once nothing is left to paint. With the
+/// window animating, a submenu stayed an empty frame (seen by fastText's
+/// user the first time the app ran on Windows). The drawn menu is a part of
+/// the window like any other.
+pub fn draw_menus(drawn: bool) {
+    DRAWN.set(drawn);
+}
+
 enum NativeMenuItem {
     Separator,
     Item {
@@ -200,6 +223,12 @@ impl NativeMenu {
     /// item is selected, its action is dispatched via [`Window::dispatch_action`].
     pub fn show(self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
         if self.items.is_empty() {
+            return;
+        }
+
+        // fastText: see `draw_menus`.
+        if DRAWN.get() {
+            fallback::show(self.items, position, window, cx);
             return;
         }
 

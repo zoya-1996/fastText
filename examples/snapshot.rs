@@ -141,6 +141,8 @@ struct Options {
     /// Rest the pointer on the first link drawn in the live view whose
     /// address has this in it (any link, with nothing in it).
     hover_link: Option<String>,
+    context_menu: Option<String>,
+    submenu: Option<String>,
     /// Settings with an app of the user's for Feishu in them (made up).
     feishu_app: bool,
     /// The document as one pushed to Feishu, which can be brought back.
@@ -226,6 +228,8 @@ fn parse_options() -> Options {
         ai_service: None,
         pick_picture: None,
         hover_link: None,
+        context_menu: None,
+        submenu: None,
         feishu_app: false,
         feishu_pushed: false,
         feishu_menu: false,
@@ -343,6 +347,11 @@ fn parse_options() -> Options {
             "--ai-service" => options.ai_service = Some(value()),
             "--pick-picture" => options.pick_picture = Some(None),
             "--hover-link" => options.hover_link = Some(String::new()),
+            // The menu under the pointer as GPUI draws it (the one the
+            // app has on Windows), brought up by the right button on this
+            // text; and the menu within it that the pointer is then put on.
+            "--context-menu" => options.context_menu = Some(value()),
+            "--submenu" => options.submenu = Some(value()),
             "--hover-link-to" => options.hover_link = Some(value()),
             "--feishu-app" => options.feishu_app = true,
             "--feishu-pushed" => {
@@ -703,6 +712,73 @@ fn main() {
             .expect("the window updates");
             cx.update_window(window, |_, window, cx| window.press("enter", cx))
                 .expect("the window updates");
+            settle(&mut cx);
+        }
+    }
+
+    if let Some(needle) = &options.context_menu {
+        // The system's own menu is no part of the window, and of no picture.
+        gpui_kit::component::native_menu::draw_menus(true);
+        let found = cx
+            .update_window(window, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .find(|text| text.visible() && text.text().contains(needle.as_str()))
+                    .map(|text| text.bounds())
+            })
+            .expect("the window updates");
+        let bounds = found.unwrap_or_else(|| panic!("--context-menu names text in view: {needle}"));
+        let position = point(bounds.left() + px(40.), bounds.top() + px(12.));
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("the window updates");
+        settle(&mut cx);
+        if let Some(label) = &options.submenu {
+            let entry = cx
+                .update_window(window, |_, window, _| {
+                    gpui_kit::base::test_support::snapshots(window)
+                        .iter()
+                        .find(|element| {
+                            element.visible()
+                                && element.role() == Some(gpui_kit::Role::MenuItem)
+                                && element.label().is_some_and(|said| {
+                                    said.trim_end_matches('\u{2003}') == label.as_str()
+                                })
+                        })
+                        .map(|element| element.bounds().center())
+                })
+                .expect("the window updates")
+                .unwrap_or_else(|| panic!("--submenu names an entry of the menu: {label}"));
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: entry,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            })
+            .expect("the window updates");
             settle(&mut cx);
         }
     }

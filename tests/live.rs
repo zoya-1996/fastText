@@ -1340,6 +1340,126 @@ fn a_press_puts_the_caret_there_and_two_select_the_word(cx: &mut TestAppContext)
     );
 }
 
+/// The entries of the menus drawn in the window that are in sight: what
+/// each says, and where it is.
+fn menu_entries(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<(String, Bounds<Pixels>)> {
+    cx.update_window(window, |_, window, _| {
+        gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .filter(|element| element.visible() && element.role() == Some(gpui_kit::Role::MenuItem))
+            .filter_map(|element| Some((element.label()?.to_string(), element.bounds())))
+            .collect()
+    })
+    .unwrap()
+}
+
+/// The menu under the pointer as GPUI draws it, which is the one the app
+/// has on Windows. The system's menu there runs a loop of its own that the
+/// painting of the window starves: the first time the app ran on Windows,
+/// a submenu of the menu of a block stayed an empty frame. Drawn, the menu
+/// can also be looked at here, which the system's never could.
+#[gpui_kit::test]
+fn the_menu_of_a_block_is_drawn_by_the_app_where_it_is_asked_to(cx: &mut TestAppContext) {
+    gpui_kit::component::native_menu::draw_menus(true);
+    let note = "The quick brown fox.\n\n末尾的一段\n";
+    let (_scratch, window, workspace) = open_note("drawn-menu", note, cx);
+    let live = live(&workspace, cx);
+    let button = |button: MouseButton, position: Point<Pixels>, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            for down in [true, false] {
+                let event = match down {
+                    true => PlatformInput::MouseDown(MouseDownEvent {
+                        button,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    false => PlatformInput::MouseUp(MouseUpEvent {
+                        button,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                };
+                window.dispatch_event(event, cx);
+            }
+        })
+        .unwrap();
+        settle(window, cx);
+    };
+    let pointer_to = |position: Point<Pixels>, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        settle(window, cx);
+    };
+    // Where an entry of the menu is drawn, by what it says: the longest of
+    // a menu has room written after it.
+    let entry = |label: &str, cx: &mut TestAppContext| {
+        menu_entries(window, cx)
+            .into_iter()
+            .find(|(text, _)| text.trim_end_matches('\u{2003}') == label)
+            .map(|(_, bounds)| bounds.center())
+    };
+    let on_the_text = |cx: &mut TestAppContext| {
+        let row = cx
+            .update(|cx| live.read(cx).row_bounds(0))
+            .expect("the row is laid out");
+        let margin = cx.update(|cx| {
+            fasttext::preview::page_margin(
+                live.read(cx).viewport_bounds().size.width,
+                fasttext::settings::PageWidth::default(),
+            )
+        });
+        point(row.left() + margin + px(60.), row.top() + px(12.))
+    };
+
+    // No menu yet.
+    assert_eq!(entry("粘贴", cx), None);
+    button(MouseButton::Right, on_the_text(cx), cx);
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("The quick brown fox.")
+    );
+    // All of it is there, in the window.
+    for label in ["剪切", "拷贝", "粘贴", "全选", "选中这一段", "格式", "高亮", "AI"] {
+        assert!(
+            entry(label, cx).is_some(),
+            "{label} is not in the menu: {:?}",
+            menu_entries(window, cx)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // An entry does what it says, and the menu is gone.
+    let select = entry("选中这一段", cx).unwrap();
+    button(MouseButton::Left, select, cx);
+    assert_eq!(selected_in_editor(&workspace, cx), "The quick brown fox.");
+    assert_eq!(entry("粘贴", cx), None);
+
+    // And one of a menu within it: with the text selected, in bold.
+    button(MouseButton::Right, on_the_text(cx), cx);
+    let format = entry("格式", cx).expect("the menu is shown again");
+    assert_eq!(entry("粗体", cx), None);
+    pointer_to(format, cx);
+    let bold = entry("粗体", cx).expect("the menu of formats opens under the pointer");
+    pointer_to(bold, cx);
+    button(MouseButton::Left, bold, cx);
+    assert_eq!(text(&workspace, cx), "**The quick brown fox.**\n\n末尾的一段\n");
+    assert_eq!(entry("粘贴", cx), None);
+}
+
 #[gpui_kit::test]
 fn the_right_button_on_rendered_text_puts_the_caret_there_for_its_menu(cx: &mut TestAppContext) {
     let (_scratch, window, workspace) = open_note(

@@ -125,6 +125,13 @@ pub fn init(cx: &mut App) {
     theme::init(cx);
     actions::bind_keys(cx);
     menus::init(cx);
+    // On Windows the menus under the pointer are drawn by GPUI, as the
+    // rest of the window is, and are not the system's: those run a loop
+    // of their own there, which the window's painting starves (see
+    // `draw_menus` in `vendor/`). On macOS they are the system's.
+    if cfg!(target_os = "windows") {
+        gpui_kit::component::native_menu::draw_menus(true);
+    }
 
     // These reach the app when no window handles them first.
     cx.on_action(|_: &Quit, cx| cx.quit());

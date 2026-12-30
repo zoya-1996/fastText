@@ -14,6 +14,7 @@
     - 系统要求退出（注销、关机）时不会先问未保存的更改：`terminate.rs` 只实现了 macOS。
     - 界面上写的快捷键提示还是 `⌘`（实际的键在 Windows 上已经是 `Ctrl`，见 `actions.rs` 的 `secondary!`）。
     - 截图工具用的是 Metal，只能在 macOS 上跑。
+  - **Windows 上的菜单是 GPUI 自己画的**（2026-12-30，`lib.rs` 的 `init` 里 `native_menu::draw_menus(true)`，开关是加在 `vendor/gpui-component` 里的，见 `vendor/README.md`）：系统的 Win32 菜单在那里“渲染很慢”，子菜单只出一个空框。所以在 Windows 上，“原生菜单”那几条坑（图标是模板图、没有最小宽度）不适用，菜单伸不出窗口。测试里打开这个开关就能看到菜单里有什么、点了是否生效（`tests/live.rs` 的 `the_menu_of_a_block_is_drawn_by_the_app_where_it_is_asked_to`），截图工具用 `--context-menu 文字 --submenu 格式` 看样子。改成自己画之后在 Windows 上是否就快了，还没有人看过。
   - **Windows 第一次有人运行是 2026-12-30**（用户，CI 打的包）：能启动、能打开文件、即时渲染能显示和编辑。当场发现并修了路径显示成 `\\?\C:\…`（见 `paths.rs`）；修好之后的包有没有再试过，以用户说的为准。
 - 优先级是排版、编辑体验、性能、macOS 原生体验、其他功能。
 - 本地 `.md` 文件就是文档；不引入私有文档格式或 Notebook 数据库。
