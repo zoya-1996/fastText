@@ -337,3 +337,19 @@ jobs:
               --verify-tag \
               "$@"
           fi
+          # Where the draft is: a draft is on no page a visitor sees, and
+          # the Releases box of the repository's front page does not count
+          # it (the user looked there, found it empty and asked where the
+          # packages were). Said on the run's own page, as a link. Asking
+          # for it also fails this step if the draft is not there after all.
+          url=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          files=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '[.assets[].name] | join("、")')
+          echo "::notice::草稿在这里（要登录才看得到，检查后在这一页点 Publish release 才对外）：$url　里面有：$files"
+          {
+            echo "### 草稿：[fastText ${TAG#v}]($url)"
+            echo
+            echo "要登录才看得到。里面有：$files"
+            echo
+            echo "检查后在那一页点 **Publish release** 才对外公开；仓库首页的 Releases 一栏只算发布了的。"
+          } >> "$GITHUB_STEP_SUMMARY"
