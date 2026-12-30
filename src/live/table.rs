@@ -1014,11 +1014,14 @@ impl LiveEditor {
 
     // Rendering
 
-    /// A table that is not being edited.
+    /// A table that is not being edited. `wash` is a color laid over all
+    /// of it, and over no more than it: for a table that holds what a
+    /// search has stepped to where it cannot be shown, see [`find`].
     pub(super) fn render_table_block(
         &self,
         id: u64,
         cells: &TableCells,
+        wash: Option<Hsla>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1039,7 +1042,7 @@ impl LiveEditor {
                     .collect()
             })
             .collect();
-        self.table_frame(id, &cells.aligns, rows, None, cx)
+        self.table_frame(id, &cells.aligns, rows, None, wash, cx)
             .into_any_element()
     }
 
@@ -1086,7 +1089,14 @@ impl LiveEditor {
                     .collect()
             })
             .collect();
-        let frame = self.table_frame(REGION_ROW, &open.cells.aligns, rows, Some(open.cell), cx);
+        let frame = self.table_frame(
+            REGION_ROW,
+            &open.cells.aligns,
+            rows,
+            Some(open.cell),
+            None,
+            cx,
+        );
         // As above the table when no cell of it is open.
         let space_above = self.space_above(region.range.start);
 
@@ -1249,6 +1259,7 @@ impl LiveEditor {
         aligns: &[ColumnAlign],
         rows: Vec<Vec<AnyElement>>,
         open: Option<(usize, usize)>,
+        wash: Option<Hsla>,
         cx: &Context<Self>,
     ) -> Div {
         let theme = cx.theme();
@@ -1339,6 +1350,10 @@ impl LiveEditor {
                 .border_color(theme.border)
                 .bg(theme.background)
                 .child(grid)
+                // Over the cells and taking no room.
+                .children(
+                    wash.map(|wash| div().absolute().inset_0().rounded(TABLE_RADIUS).bg(wash)),
+                )
                 .child(self.table_strip(id, false, open.is_some(), cx))
                 .child(self.table_strip(id, true, open.is_some(), cx)),
         )

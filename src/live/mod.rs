@@ -10,6 +10,7 @@
 //! A table is the exception to "shown as its source": it stays a table and
 //! opens one cell at a time, see [`table`].
 
+mod find;
 mod heading;
 mod item;
 mod link;
@@ -44,7 +45,7 @@ use gpui_kit::component::{
     input::{
         Backspace, BufferPoint, Copy, Cut, Delete, Editor, EditorState, Enter, Escape,
         IndentInline, InputEditsEvent, InputEvent, MoveDown, MoveLeft, MoveRight, MoveUp,
-        OutdentInline, Redo, RopeExt as _, Search, SelectAll, TabSize, Undo,
+        OutdentInline, Redo, RopeExt as _, SelectAll, TabSize, Undo,
     },
     scroll::Scrollbar,
     text::MarkdownExtensions,
@@ -250,9 +251,6 @@ enum Row {
 /// What the live view asks of the window around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveEvent {
-    /// Find was invoked. Searching works on the whole source, which this
-    /// view only ever shows a block of.
-    FindRequested,
     /// The file of the selected picture is to be thrown away, and the
     /// picture taken out with it. Files are not this view's to move.
     TrashPicture,
@@ -374,6 +372,9 @@ pub struct LiveEditor {
     hover_task: Option<Task<()>>,
     /// The menu open on the table being edited, if one is.
     table_menu: Option<TableMenu>,
+    /// What is being looked for in the document, while the bar of the
+    /// search is over this view; see [`find`].
+    finding: Option<find::Finding>,
 }
 
 impl LiveEditor {
@@ -434,6 +435,7 @@ impl LiveEditor {
             hovered_link: None,
             hover_task: None,
             table_menu: None,
+            finding: None,
             picture: None,
             picture_drag: None,
             picture_frame: Rc::default(),
@@ -998,6 +1000,8 @@ impl LiveEditor {
             .collect();
         self.blocks = parsed;
         self.text_len = text.len();
+        // What is looked for is looked for in the text as it now is.
+        self.refresh_found(text);
         let blocks = &self.blocks;
         self.table_geometry
             .borrow_mut()
@@ -1651,6 +1655,12 @@ impl LiveEditor {
                 cx,
             );
         });
+        if self.finding.is_some() {
+            // The blocks were moved along, not parsed again: the places
+            // of what is looked for are found anew.
+            let text = self.document.read(cx).text(cx);
+            self.refresh_found(&text);
+        }
         cx.notify();
     }
 

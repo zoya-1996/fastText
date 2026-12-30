@@ -2429,19 +2429,307 @@ fn the_wheel_scrolls_the_page_over_the_open_block(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_keyboard_opens_a_block_and_find_goes_to_the_source(cx: &mut TestAppContext) {
+fn the_keyboard_opens_a_block(cx: &mut TestAppContext) {
     let (_scratch, window, workspace) = open_note("keys", NOTE, cx);
     assert_eq!(open_source(&workspace, cx), None);
 
     press("down", window, cx);
     assert_eq!(open_source(&workspace, cx).as_deref(), Some("# Title"));
+}
 
+/// What the bar of the search says of what was found: `2/5`.
+fn found(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> String {
+    cx.update(|cx| workspace.read(cx).find_status(cx))
+}
+
+/// Where the place the search has stepped to was drawn, if it was.
+fn found_box(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<Bounds<Pixels>> {
+    let live = live(workspace, cx);
+    cx.update(|cx| live.read(cx).found_box())
+}
+
+/// Where every row that is laid out is.
+fn rows_laid_out(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<Bounds<Pixels>> {
+    let live = live(workspace, cx);
+    cx.update(|cx| {
+        let live = live.read(cx);
+        (0..live.block_count())
+            .filter_map(|row| live.row_bounds(row))
+            .collect()
+    })
+}
+
+const FOUND_IN: &str = "# The one title\n\nfirst **one** and one more\n\n- an item with one\n\n| a | b |\n| --- | --- |\n| one | two |\n\n```\nlet one = 1;\n```\n\nthe last\n";
+
+#[gpui_kit::test]
+fn what_is_looked_for_is_found_in_the_live_view_and_marked_where_it_is_drawn(
+    cx: &mut TestAppContext,
+) {
+    let (_scratch, window, workspace) = open_note("find", FOUND_IN, cx);
+    let live = live(&workspace, cx);
+    let view = |cx: &mut TestAppContext| cx.update(|cx| workspace.read(cx).view_mode());
+    let is_open = |cx: &mut TestAppContext| cx.update(|cx| workspace.read(cx).find_is_open());
+    let before = rows_laid_out(&workspace, cx);
+
+    // Asked for with a block open: the search is over the page, which
+    // stays the page, and the block is closed.
+    press("down", window, cx);
+    assert!(open_source(&workspace, cx).is_some());
     press("cmd-f", window, cx);
+    assert!(is_open(cx));
+    assert_eq!(view(cx), ViewMode::Live);
+    assert_eq!(open_source(&workspace, cx), None);
+    let (bar, pane) = cx
+        .update_window(window, |_, window, _| {
+            (
+                window.find("find-bar").bounds(),
+                window.find("live-pane").bounds(),
+            )
+        })
+        .unwrap();
+    assert!(bar.left() > pane.center().x && bar.right() <= pane.right());
+    assert!(bar.top() >= pane.top() && bar.bottom() < pane.top() + px(60.));
+
+    // What is typed goes to the bar and is found as it is typed: in a
+    // heading, in a paragraph twice, in an item, in a cell, in code.
+    type_text("one", window, cx);
+    assert_eq!(text(&workspace, cx), FOUND_IN);
+    assert_eq!(found(&workspace, cx), "1/6");
+    assert_eq!(cx.update(|cx| live.read(cx).marks_drawn()), 6);
+    // Nothing on the page moved for it.
+    assert_eq!(rows_laid_out(&workspace, cx), before);
+
+    // The one stepped to is told from the others where it is drawn: in
+    // its row, and for each step further on.
+    let page = cx.update(|cx| live.read(cx).viewport_bounds());
+    let mut boxes = Vec::new();
+    for step in 0..6 {
+        assert_eq!(found(&workspace, cx), format!("{}/6", step + 1));
+        let place = cx.update(|cx| live.read(cx).found_place()).unwrap();
+        assert_eq!(&FOUND_IN[place.clone()], "one");
+        let drawn = found_box(&workspace, cx).expect("the place is drawn");
+        let row = cx
+            .update(|cx| {
+                let live = live.read(cx);
+                live.row_bounds(live.row_of(place.start))
+            })
+            .expect("its row is laid out");
+        assert!(drawn.size.width > px(4.), "{drawn:?}");
+        assert!(
+            drawn.top() >= row.top() && drawn.bottom() <= row.bottom(),
+            "{drawn:?} in {row:?}"
+        );
+        assert!(drawn.top() >= page.top() && drawn.bottom() <= page.bottom());
+        boxes.push(drawn);
+        press("enter", window, cx);
+    }
+    // Round to the first again, and with Shift back to the last.
+    assert_eq!(found(&workspace, cx), "1/6");
+    press("shift-enter", window, cx);
+    assert_eq!(found(&workspace, cx), "6/6");
+    // Two in one line of a paragraph: the second is further along it.
+    assert_eq!(boxes[1].top(), boxes[2].top());
+    assert!(boxes[2].left() > boxes[1].right());
+    // And no two of them in one place.
+    for (ix, drawn) in boxes.iter().enumerate() {
+        assert!(!boxes[..ix].contains(drawn), "{boxes:?}");
+    }
+    // No block was opened by any of it, and nothing moved.
+    assert_eq!(open_source(&workspace, cx), None);
+    assert_eq!(view(cx), ViewMode::Live);
+    assert_eq!(rows_laid_out(&workspace, cx), before);
+
+    // Escape puts the bar away, and the caret is in the page, on the
+    // place that was stepped to: what is typed takes its place.
+    press("shift-enter", window, cx);
+    press("shift-enter", window, cx);
+    assert_eq!(found(&workspace, cx), "4/6");
+    press("escape", window, cx);
+    assert!(!is_open(cx));
+    assert_eq!(cx.update(|cx| live.read(cx).marks_drawn()), 0);
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("- an item with one")
+    );
+    type_text("1", window, cx);
+    assert_eq!(text(&workspace, cx), FOUND_IN.replace("with one", "with 1"));
+}
+
+#[gpui_kit::test]
+fn a_place_far_down_a_long_document_is_scrolled_to(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+
+    let mut note = String::from("# A long one\n\n");
+    for paragraph in 0..400 {
+        note.push_str(&format!("paragraph {paragraph} of many, with words\n\n"));
+    }
+    note.push_str("and the needle is here\n\n");
+    for paragraph in 0..40 {
+        note.push_str(&format!("after it, paragraph {paragraph}\n\n"));
+    }
+    let (_scratch, window, workspace) = open_note("find-far", &note, cx);
+    let live = live(&workspace, cx);
+    let place = note.find("needle").unwrap();
+    let row = cx.update(|cx| live.read(cx).row_of(place));
+    assert_eq!(cx.update(|cx| live.read(cx).row_bounds(row)), None);
+
+    dispatch(Search, window, cx);
+    type_text("needle", window, cx);
+    assert_eq!(found(&workspace, cx), "1/1");
+    // In view, clear of the bar over the top of the page, and marked.
+    let page = cx.update(|cx| live.read(cx).viewport_bounds());
+    let drawn = found_box(&workspace, cx).expect("the place is drawn");
+    assert!(
+        drawn.top() >= page.top() + px(40.) && drawn.bottom() <= page.bottom(),
+        "{drawn:?} in {page:?}"
+    );
+    // And it stays there: the page does not go on scrolling.
+    settle(window, cx);
+    assert_eq!(found_box(&workspace, cx), Some(drawn));
+
+    // Looked for from the top again, a place in view is not scrolled to.
+    press("escape", window, cx);
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("and the needle is here")
+    );
+}
+
+#[gpui_kit::test]
+fn what_is_found_in_the_live_view_is_replaced_there(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Undo;
+
+    let note = "one two one\n\nthree **one**\n";
+    let (_scratch, window, workspace) = open_note("find-replace", note, cx);
+    let type_into = |field: fn(&Workspace) -> &Entity<gpui_kit::component::input::InputState>,
+                     value: &'static str,
+                     cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let field = field(workspace.read(cx)).clone();
+            field.update(cx, |field, cx| {
+                field.set_value(value, window, cx);
+                field.focus(window, cx);
+            });
+            workspace.update(cx, |workspace, cx| {
+                let query = workspace.find_query().read(cx).value().to_string();
+                workspace.look_for(&query, window, cx);
+            });
+        })
+        .unwrap();
+        settle(window, cx);
+    };
+    // By its keys, with no block open to have them.
+    press("cmd-alt-f", window, cx);
+    assert!(cx.update(|cx| workspace.read(cx).find_is_open()));
     assert_eq!(
         cx.update(|cx| workspace.read(cx).view_mode()),
-        ViewMode::Editor
+        ViewMode::Live
     );
-    assert_eq!(text(&workspace, cx), NOTE);
+    type_into(Workspace::find_query, "one", cx);
+    assert_eq!(found(&workspace, cx), "1/3");
+
+    // One place, and on to the next; then all that are left.
+    type_into(Workspace::find_replacement, "1", cx);
+    press("enter", window, cx);
+    assert_eq!(text(&workspace, cx), "1 two one\n\nthree **one**\n");
+    assert_eq!(found(&workspace, cx), "1/2");
+    click("find-replace-all", window, cx);
+    assert_eq!(text(&workspace, cx), "1 two 1\n\nthree **1**\n");
+    assert_eq!(found(&workspace, cx), "0/0");
+    // The page shows what the document now says.
+    let live = live(&workspace, cx);
+    assert!(cx.update(|cx| live.read(cx).shows_the_document(cx)));
+
+    // Each is a change of its own to take back.
+    press("escape", window, cx);
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), "1 two one\n\nthree **one**\n");
+    dispatch(Undo, window, cx);
+    assert_eq!(text(&workspace, cx), note);
+}
+
+#[gpui_kit::test]
+fn a_place_that_is_not_drawn_is_found_and_shown_when_the_search_is_put_away(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::Search;
+
+    // In the address of a link, which the page does not show.
+    let note = "first\n\nsee [the site](https://needle.example) for it\n";
+    let (_scratch, window, workspace) = open_note("find-hidden", note, cx);
+    dispatch(Search, window, cx);
+    type_text("needle", window, cx);
+    assert_eq!(found(&workspace, cx), "1/1");
+    assert_eq!(found_box(&workspace, cx), None);
+    assert_eq!(open_source(&workspace, cx), None);
+
+    press("escape", window, cx);
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("see [the site](https://needle.example) for it")
+    );
+    type_text("x", window, cx);
+    assert_eq!(
+        text(&workspace, cx),
+        "first\n\nsee [the site](https://x.example) for it\n"
+    );
+}
+
+#[gpui_kit::test]
+fn a_place_in_the_address_of_a_link_is_told_from_the_one_in_its_text(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+
+    // Three places in the source, two of them in what is drawn: the
+    // second is in the address.
+    let note = "a needle, [the needle](https://needle.example) and more\n";
+    let (_scratch, window, workspace) = open_note("find-link", note, cx);
+    let live = live(&workspace, cx);
+    dispatch(Search, window, cx);
+    type_text("needle", window, cx);
+    assert_eq!(found(&workspace, cx), "1/3");
+    assert_eq!(cx.update(|cx| live.read(cx).marks_drawn()), 2);
+    let first = found_box(&workspace, cx).expect("the first is drawn");
+    press("enter", window, cx);
+    let in_the_text = found_box(&workspace, cx).expect("the one in the link's text is drawn");
+    assert!(in_the_text.left() > first.right());
+    // The one in the address is not drawn: neither of the others is
+    // marked as the one stepped to.
+    press("enter", window, cx);
+    assert_eq!(found(&workspace, cx), "3/3");
+    assert_eq!(found_box(&workspace, cx), None);
+    press("enter", window, cx);
+    assert_eq!(found_box(&workspace, cx), Some(first));
+}
+
+#[gpui_kit::test]
+fn the_search_goes_with_the_document_from_one_view_to_the_other(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+
+    let (_scratch, window, workspace) = open_note("find-views", FOUND_IN, cx);
+    let live = live(&workspace, cx);
+    dispatch(Search, window, cx);
+    type_text("one", window, cx);
+    assert_eq!(found(&workspace, cx), "1/6");
+
+    // In the source the same places are counted, by the editor now.
+    dispatch(ShowEditor, window, cx);
+    assert!(cx.update(|cx| workspace.read(cx).find_is_open()));
+    assert!(!cx.update(|cx| live.read(cx).is_finding()));
+    assert!(
+        found(&workspace, cx).ends_with("/6"),
+        "{}",
+        found(&workspace, cx)
+    );
+
+    // And back in the live view, by the view.
+    dispatch(ShowLive, window, cx);
+    assert!(cx.update(|cx| live.read(cx).is_finding()));
+    assert!(
+        found(&workspace, cx).ends_with("/6"),
+        "{}",
+        found(&workspace, cx)
+    );
+    assert!(cx.update(|cx| live.read(cx).marks_drawn()) > 0);
 }
 
 #[gpui_kit::test]
@@ -4350,6 +4638,74 @@ fn wide_spaces_in_a_cell_are_its_text(cx: &mut TestAppContext) {
     press("escape", window, cx);
     let text = text(&workspace, cx);
     assert!(text.contains("| \u{3000}中\u{3000} | safex |"), "{text:?}");
+}
+
+/// What looking for text in a long document costs: each letter of what is
+/// looked for, a word that is all over the document and one that is in few
+/// places, and each step on, with the frame drawn after it:
+/// `cargo test --release --test live what_looking_for_text_in_a_long_document_costs -- --ignored --nocapture`
+#[gpui_kit::test]
+#[ignore]
+fn what_looking_for_text_in_a_long_document_costs(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+    use std::time::{Duration, Instant};
+
+    for copies in [1usize, 20, 100] {
+        let long: String = (0..copies)
+            .map(|copy| format!("第 {copy} 份\n\n{}\n\n", fasttext::SYNTAX_GUIDE.trim_end()))
+            .collect();
+        let (_scratch, window, workspace) = open_note("long-find", &long, cx);
+        println!("{} KB, {} lines", long.len() / 1024, long.lines().count());
+        dispatch(Search, window, cx);
+        let times = 20u32;
+        let step =
+            |what: &str, cx: &mut TestAppContext, act: &mut dyn FnMut(u32, &mut TestAppContext)| {
+                let (mut acted, mut drawn) = (Duration::ZERO, Duration::ZERO);
+                for time in 0..times {
+                    let started = Instant::now();
+                    act(time, cx);
+                    cx.run_until_parked();
+                    acted += started.elapsed();
+                    let started = Instant::now();
+                    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                        .unwrap();
+                    cx.run_until_parked();
+                    drawn += started.elapsed();
+                }
+                println!(
+                    "  {what:<34} {:>10.2?}  and the frame after {:>10.2?}  ({})",
+                    acted / times,
+                    drawn / times,
+                    found(&workspace, cx)
+                );
+            };
+        let look_for = |words: [&'static str; 2]| {
+            let workspace = workspace.clone();
+            move |time: u32, cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.look_for(words[time as usize % 2], window, cx)
+                    });
+                })
+                .unwrap();
+            }
+        };
+        // Two words by turns, so that each time is another search.
+        step("a word all over it", cx, &mut look_for(["的", "一"]));
+        step(
+            "a word in few places",
+            cx,
+            &mut look_for(["先把想法", "写下来"]),
+        );
+        step("a step to the next place", cx, &mut |_, cx| {
+            cx.update_window(window, |_, window, cx| {
+                let field = workspace.read(cx).find_query().clone();
+                field.update(cx, |field, cx| field.focus(window, cx));
+                window.press("enter", cx);
+            })
+            .unwrap();
+        });
+    }
 }
 
 /// What moving about a long document costs, each step with the frame drawn
@@ -6998,6 +7354,101 @@ fn no_frame_is_out_of_place_as_the_caret_goes_from_block_to_block(cx: &mut TestA
     let (_scratch, window, workspace) = open_note("frames-between-blocks", note, cx);
     settle(window, cx);
     let said = frames_out_of_place_between_rows(px(0.), &workspace, window, cx);
+    assert!(
+        said.is_empty(),
+        "{} frames out of place:\n{}",
+        said.len(),
+        said.join("\n")
+    );
+}
+
+/// Nor as text is looked for: when the bar comes over the page and the
+/// block that was open closes, as the places are marked, as the search
+/// steps to one in view and to one far down the page, and when it is put
+/// away and the block of the place opens. The page is scrolled to a place
+/// out of view in one frame, not to somewhere near it first.
+#[gpui_kit::test]
+fn no_frame_is_out_of_place_as_text_is_looked_for(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Search;
+
+    let mut note = String::from(
+        "# 一份文档的标题写在这里\n\n这是正文的一段，里面有**加粗的 needle 几个字**，后面还有一些字。\n\n- 列表的第一项写在这里，也有 needle 一词\n\n",
+    );
+    for paragraph in 0..120 {
+        note.push_str(&format!(
+            "第 {paragraph} 段，写得长一些，好占一行的地方。\n\n"
+        ));
+        if paragraph % 7 == 3 {
+            note.push_str("## 中间的一个标题\n\n| 表格的甲列 | 表格的乙列 |\n| --- | --- |\n| 一格 | 另一格 |\n\n");
+        }
+    }
+    note.push_str("很靠后的一段，里面才又有 needle 这个词。\n\n");
+    for paragraph in 0..30 {
+        note.push_str(&format!("它后面的第 {paragraph} 段。\n\n"));
+    }
+    let (_scratch, window, workspace) = open_note("frames-find", &note, cx);
+    settle(window, cx);
+    let seen = frames::watch(&workspace, window, cx);
+    let step = |frames: usize, cx: &mut TestAppContext| {
+        for _ in 0..frames {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    };
+    let mut said = Vec::new();
+    let mut during =
+        |what: &str, act: &mut dyn FnMut(&mut TestAppContext), cx: &mut TestAppContext| {
+            step(2, cx);
+            let before = seen.borrow().len() - 1;
+            act(cx);
+            step(8, cx);
+            for line in frames::out_of_place(&seen.borrow(), before) {
+                said.push(format!("{what}: {line}"));
+            }
+        };
+    edit("这是正文的一段", Caret::Start, &workspace, window, cx);
+    during(
+        "the search is begun",
+        &mut |cx| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_action(Box::new(Search), cx)
+            })
+            .unwrap();
+        },
+        cx,
+    );
+    assert!(cx.update(|cx| workspace.read(cx).find_is_open()));
+    during(
+        "the words are typed",
+        &mut |cx| {
+            cx.update_window(window, |_, window, cx| window.input("needle", cx))
+                .unwrap();
+        },
+        cx,
+    );
+    assert_eq!(found(&workspace, cx), "1/3");
+    let key = |key: &'static str| {
+        move |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.press(key, cx))
+                .unwrap();
+        }
+    };
+    during("a step to a place in view", &mut key("enter"), cx);
+    assert_eq!(found(&workspace, cx), "2/3");
+    during("a step to a place far down", &mut key("enter"), cx);
+    assert_eq!(found(&workspace, cx), "3/3");
+    assert!(found_box(&workspace, cx).is_some());
+    during("a step round to the first", &mut key("enter"), cx);
+    assert_eq!(found(&workspace, cx), "1/3");
+    during("a step back to the last", &mut key("shift-enter"), cx);
+    during("the search is put away", &mut key("escape"), cx);
+    assert_eq!(
+        open_source(&workspace, cx).as_deref(),
+        Some("很靠后的一段，里面才又有 needle 这个词。")
+    );
     assert!(
         said.is_empty(),
         "{} frames out of place:\n{}",

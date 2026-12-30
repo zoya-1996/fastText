@@ -412,7 +412,7 @@ impl LiveEditor {
     /// those of where the caret last rested: selecting moves nothing. An
     /// input method is left to compose in the text as it stands.
     pub(super) fn tend_marks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.put_marks(None, window, cx);
+        self.put_marks(None, false, window, cx);
     }
 
     /// Selects `selection` of what the region's editor stands for (see
@@ -424,8 +424,31 @@ impl LiveEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_written_showing(selection, false, window, cx);
+    }
+
+    /// As [`Self::select_written`], with the marks of what the selection
+    /// begins in brought out, as a caret there brings them out: for
+    /// selecting what is otherwise out of sight, the address of a link
+    /// say, which a search has found.
+    pub(super) fn select_written_in_sight(
+        &mut self,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_written_showing(selection, true, window, cx);
+    }
+
+    fn select_written_showing(
+        &mut self,
+        selection: Range<usize>,
+        in_sight: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.conceals_marks() {
-            self.put_marks(Some(selection), window, cx);
+            self.put_marks(Some(selection), in_sight, window, cx);
             return;
         }
         let Some(region) = self.region.as_ref() else {
@@ -437,9 +460,13 @@ impl LiveEditor {
         });
     }
 
+    /// `in_sight` is for a selection asked for with `select`: the marks
+    /// of what it begins in are shown with it, see
+    /// [`Self::select_written_in_sight`].
     fn put_marks(
         &mut self,
         select: Option<Range<usize>>,
+        in_sight: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -500,7 +527,7 @@ impl LiveEditor {
         // they are those of where the caret last rested, if the text is
         // still the one it rested in: none come out for a selection, and
         // none for one a command made.
-        if selected.is_empty() {
+        if selected.is_empty() || in_sight {
             marks.rested = Some(selected.start);
         } else if select.is_some() {
             marks.rested = None;

@@ -460,6 +460,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("x"), Cut, Some(LIVE_CONTEXT)),
         KeyBinding::new(secondary!("shift-z"), Redo, Some(LIVE_CONTEXT)),
         KeyBinding::new(secondary!("f"), Search, Some(LIVE_CONTEXT)),
+        KeyBinding::new(secondary!("alt-f"), Replace, Some(LIVE_CONTEXT)),
         // ⇧⌘F searches the folder, as it searches the project in other
         // editors. gpui-kit's inputs have it for "find and replace"; with
         // the caret in one, their binding would win, so it is replaced

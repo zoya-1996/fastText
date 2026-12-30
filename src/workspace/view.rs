@@ -17,6 +17,11 @@ impl Workspace {
         }
         self.scroll_sync = ScrollSync::default();
         self.focus_active_pane(window, cx);
+        // What is looked for goes on being looked for, by the view that
+        // now shows the document.
+        if previous != mode {
+            self.apply_find(cx);
+        }
         self.save_settings();
         cx.notify();
     }

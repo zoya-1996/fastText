@@ -1,5 +1,5 @@
-//! Find and replace in the source editor: a small bar at the top right of
-//! the pane.
+//! Find and replace in the document showing: a small bar at the top right
+//! of the pane, over the source or over the live view, whichever it is.
 //!
 //! The editor has a panel of its own for this. It lies across the whole
 //! pane above the text, pushing the text down, for a field a few words
@@ -10,6 +10,12 @@
 //! `searchable`, the commands that would open its panel come here instead,
 //! and what is drawn is this: over the corner of the text, as wide as it
 //! needs to be, and put away by Escape wherever the caret is.
+//!
+//! In the live view the search stays in the live view: the same words are
+//! found at the same places of the source, and marked in the text as it is
+//! drawn (see `live::find`). It used to hand over to the source view, and
+//! whoever searched a page they were reading found themselves looking at
+//! its Markdown.
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
@@ -65,6 +71,13 @@ impl Workspace {
         if !self.find.open || self.find.query.read(cx).value().is_empty() {
             return String::new();
         }
+        if self.finds_in_live() {
+            return match self.active_live().read(cx).found() {
+                Some((Some(current), count)) => format!("{}/{count}", current + 1),
+                Some((None, _)) => "0/0".into(),
+                None => String::new(),
+            };
+        }
         let editor = self.active_document().read(cx).editor().read(cx);
         editor.search_session().matcher.label()
     }
@@ -83,19 +96,33 @@ impl Workspace {
         self.active_document().read(cx).editor().clone()
     }
 
+    /// Whether what is looked for is looked for in the live view: there
+    /// the view marks the places itself, in the text as it draws it.
+    fn finds_in_live(&self) -> bool {
+        self.view_mode == ViewMode::Live
+    }
+
     /// Shows the bar, with the caret in it, looking for what is selected
     /// in the text if anything is. `replacing` brings the second field
     /// with it.
     pub fn show_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The source is where the search is: the preview has no caret to
-        // go from, and the live view hands over to the source (see
-        // `on_live_event`).
-        if !matches!(self.view_mode, ViewMode::Editor | ViewMode::Split) || self.settings_open {
+        // The preview has no caret to go from.
+        if self.view_mode == ViewMode::Preview || self.settings_open {
             return;
         }
         self.find.open = true;
         self.find.replacing |= replacing;
-        let selected = self.find_editor(cx).read(cx).selected_text().to_string();
+        let selected = if self.finds_in_live() {
+            // What is selected in the block that is open, as it is written:
+            // that is what is found. The block closes, and the page is
+            // all as it is drawn.
+            let live = self.active_live().clone();
+            let selected = live.read(cx).selected_source(cx).unwrap_or_default();
+            live.update(cx, |live, cx| live.begin_finding(window, cx));
+            selected
+        } else {
+            self.find_editor(cx).read(cx).selected_text().to_string()
+        };
         let query = self.find.query.clone();
         query.update(cx, |query, cx| {
             if !selected.is_empty() && !selected.contains('\n') {
@@ -124,6 +151,14 @@ impl Workspace {
             return false;
         }
         self.find.open = false;
+        if self.finds_in_live() {
+            // The block of the place stepped to opens with the place
+            // selected; a block opened since keeps the caret it has.
+            let live = self.active_live().clone();
+            live.update(cx, |live, cx| live.stop_finding(true, window, cx));
+            cx.notify();
+            return true;
+        }
         let editor = self.find_editor(cx);
         editor.update(cx, |editor, cx| {
             let marked = {
@@ -142,14 +177,20 @@ impl Workspace {
         true
     }
 
-    /// Has the editor of the document showing look for what the bar says,
-    /// and every other stop looking.
+    /// Has the view of the document showing look for what the bar says,
+    /// its editor or its live view, and every other stop looking.
     pub(super) fn apply_find(&mut self, cx: &mut Context<Self>) {
+        let in_live = self.find.open && self.finds_in_live();
+        let in_source = self.find.open && !in_live;
         let showing = self.find_editor(cx);
+        let live = self.active_live().clone();
         for open in &self.documents {
             let editor = open.document.read(cx).editor().clone();
-            if editor != showing && editor.read(cx).search_session().is_active() {
+            if !(in_source && editor == showing) && editor.read(cx).search_session().is_active() {
                 editor.update(cx, |editor, cx| editor.close_search(cx));
+            }
+            if !(in_live && open.live == live) && open.live.read(cx).is_finding() {
+                open.live.update(cx, |live, cx| live.forget_found(cx));
             }
         }
         if !self.find.open {
@@ -157,13 +198,23 @@ impl Workspace {
         }
         let query = self.find.query.read(cx).value().to_string();
         let case_insensitive = !self.find.case_sensitive;
-        showing.update(cx, |editor, cx| {
-            editor.set_search_query(query, case_insensitive, cx)
-        });
+        if in_live {
+            live.update(cx, |live, cx| live.look_for(&query, case_insensitive, cx));
+        } else {
+            showing.update(cx, |editor, cx| {
+                editor.set_search_query(query, case_insensitive, cx)
+            });
+        }
         cx.notify();
     }
 
-    fn find_step(&mut self, back: bool, cx: &mut Context<Self>) {
+    fn find_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finds_in_live() {
+            let live = self.active_live().clone();
+            live.update(cx, |live, cx| live.step_found(back, window, cx));
+            cx.notify();
+            return;
+        }
         self.find_editor(cx).update(cx, |editor, cx| {
             if back {
                 editor.previous_search_match(cx);
@@ -176,6 +227,12 @@ impl Workspace {
 
     fn find_replace(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let with = self.find.replacement.read(cx).value().to_string();
+        if self.finds_in_live() {
+            let live = self.active_live().clone();
+            live.update(cx, |live, cx| live.replace_found(&with, all, window, cx));
+            cx.notify();
+            return;
+        }
         self.find_editor(cx).update(cx, |editor, cx| {
             if all {
                 editor.replace_all_search_matches(&with, window, cx);
@@ -190,13 +247,13 @@ impl Workspace {
         &mut self,
         _: &Entity<InputState>,
         event: &InputEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             InputEvent::Change => self.apply_find(cx),
             // Return goes on to the next match, and with Shift back.
-            InputEvent::PressEnter { shift, .. } => self.find_step(*shift, cx),
+            InputEvent::PressEnter { shift, .. } => self.find_step(*shift, window, cx),
             _ => {}
         }
     }
@@ -213,8 +270,8 @@ impl Workspace {
         }
     }
 
-    /// The bar, laid over the top right corner of the source pane. `None`
-    /// while it is put away.
+    /// The bar, laid over the top right corner of the pane the search is
+    /// in. `None` while it is put away.
     pub(super) fn render_find(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.find.open {
             return None;
@@ -270,7 +327,7 @@ impl Workspace {
                     .icon(IconName::ChevronUp)
                     .disabled(!has_matches)
                     .tooltip("上一个（⇧↵）")
-                    .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.find_step(true, window, cx))),
             )
             .child(
                 Button::new("find-next")
@@ -279,7 +336,7 @@ impl Workspace {
                     .icon(IconName::ChevronDown)
                     .disabled(!has_matches)
                     .tooltip("下一个（↵）")
-                    .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.find_step(false, window, cx))),
             )
             .child(
                 Button::new("find-replacing")
